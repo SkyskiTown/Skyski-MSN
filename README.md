@@ -13,11 +13,11 @@
 - 固定 [第三方 AZUL 候选镜像](https://github.com/CubeNotFound/CrossTalk-AZUL-fork/tree/3b5543c34c74a34c25e232daf2962c9b7133cbec)，已核验 725 个 Git 文件和 125 个 Python 源文件语法。
 - 本仓库保存独立核验工具及候选补丁，不重新分发 AZUL 完整源码，也不声称镜像为官方最新版。
 - 已定位 Brutus 和 ins-client 依赖的导入位置，并为非开发模式准备最小延迟导入补丁。仅验证补丁可应用，未运行 AZUL。
-- 详细结果与阻塞见 [候选源码检查](docs/AZUL-AUDIT.md)。
+- 详细结果与阻塞见 [候选源码检查](docs/AZUL-AUDIT.md)。新增 [隔离实验环境](docs/LAB.md)，用于真实模块导入与空数据库初始化验收；远程结果待 CI。
 
 ## 本地复现（仅核验，不启动上游）
 
-要求 Git、Python 3.11+，建议 Debian。在 Git Bash 或 Linux shell 中运行：
+要求 Git、Python 3.12+，建议 Debian。在 Git Bash 或 Linux shell 中运行：
 
 ```bash
 git clone https://github.com/SkyskiTown/Skyski-MSN.git
