@@ -1,0 +1,16 @@
+{
+  "repository": "https://github.com/CubeNotFound/CrossTalk-AZUL-fork.git",
+  "commit": "3b5543c34c74a34c25e232daf2962c9b7133cbec",
+  "tree": "8f9dd299147665b2217f3fb5c219e69509072ad2",
+  "tracked_files": 725,
+  "python_files": 125,
+  "license": "CC BY-NC 4.0 (candidate LICENSE)",
+  "critical_blobs": {
+    "LICENSE": "249197041b4579cc9ca65189cdb6ebcfd082cb56",
+    "README.md": "99938e375c5d9b392dbe20fd48a620556549de6d",
+    "deps.txt": "14dcfbc1b5a14e8fd74602e802c607a79d51bfdd",
+    "core/http.py": "a42750b98d258f3510a2b35a44d3ce19608774c3",
+    "util/ins_link.py": "eaf3153a2dc93607a06e00bc3060b93985d2cf02",
+    "settings.py": "6da5caa6ac317454cc56269dfc7fc42cd152c895"
+  }
+}

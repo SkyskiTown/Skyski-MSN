@@ -1,0 +1,26 @@
+name: AZUL source audit (no runtime)
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  static-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test our audit tool
+        run: python -m unittest discover -s tests -v
+      - name: Fetch pinned public mirror (do not run its code)
+        run: |
+          git clone --no-recurse-submodules https://github.com/CubeNotFound/CrossTalk-AZUL-fork.git candidate
+          git -C candidate checkout --detach 3b5543c34c74a34c25e232daf2962c9b7133cbec
+      - name: Verify source blobs and Python syntax
+        run: python tools/audit_candidate.py candidate
+      - name: Check minimal candidate patch
+        run: git -C candidate apply --check ../patches/0001-defer-development-brutus-import.patch
