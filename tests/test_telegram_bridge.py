@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 import sqlite3
 import threading
 import tempfile
@@ -406,7 +407,7 @@ class BridgeTests(unittest.TestCase):
     def test_legacy_ledger_migration_and_crash_recovery(self):
         from outbox import _private_file
         _private_file(self.path)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("PRAGMA application_id=1397575252")
             db.execute("CREATE TABLE bot_state(bot INTEGER PRIMARY KEY, offset INTEGER NOT NULL)")
             db.execute("INSERT INTO bot_state VALUES(?,17)",(BOT,))
