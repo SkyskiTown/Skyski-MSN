@@ -13,7 +13,7 @@ import time
 from client_config import ClientConfig, MAX_CONFIG_BYTES, _pairs, _no_constant
 from client_runtime import ClientRuntime, RuntimeOperationError
 from email_adapter import EmailAPI, EmailServer, EmailDispatcher
-from telegram_bot import TelegramBot, positive_id
+from telegram_bot import TelegramBot, TelegramError, positive_id
 from telegram_bridge import Binding, TelegramBridge, TelegramCursorReview
 from identity_book import IdentityBook, BindingDenied
 import json
@@ -97,6 +97,9 @@ class UnifiedHost:
         self._workers = []
         self._stop = Event()
         self._lock = Lock()
+        self._lifecycle = Lock()
+        self._telegram_worker = None
+        self._telegram_error = None
         self._status = {"email":"disabled" if email_keys is None else "configured",
                         "telegram":"disabled" if telegram is None else "configured"}
         self._started = False
@@ -114,6 +117,29 @@ class UnifiedHost:
         with self._lock:
             self._status[name] = state
 
+    def telegram_diagnostic(self):
+        # No transport descriptions, webhook URLs, credentials, or bodies.
+        with self._lifecycle:
+            with self._lock:
+                return {"reason":self._telegram_error,
+                        "retryable":self._telegram_can_restart()}
+
+    def _telegram_can_restart(self):
+        return (self._started and not self._closed and self.telegram is not None
+                and self._status["telegram"] in ("failed","cursor_review")
+                and self._telegram_worker is not None and not self._telegram_worker.is_alive())
+
+    def retry_telegram(self):
+        """Explicit owner-only retry of a stopped adapter, never of a send."""
+        with self._lifecycle:
+            with self._lock:
+                if not self._telegram_can_restart():
+                    raise RuntimeOperationError("conflict")
+                self._telegram_error = None
+                self._status["telegram"] = "starting"
+            self._workers.remove(self._telegram_worker)
+            self._telegram_worker = self._worker("telegram",self._telegram_loop)
+
     def _email_ok(self):
         return not self._stop.is_set() and self.adapter_status()["email"]=="running"
 
@@ -124,15 +150,26 @@ class UnifiedHost:
             try:
                 fn()
             except TelegramCursorReview:
-                self._state(name,"cursor_review")
+                with self._lock:
+                    self._telegram_error = "cursor_review"
+                    self._status[name] = "cursor_review"
+            except TelegramError as exc:
+                with self._lock:
+                    if name == "telegram":
+                        self._telegram_error = exc.reason
+                    self._status[name] = "failed"
             except Exception:
-                self._state(name,"failed")
+                with self._lock:
+                    if name == "telegram":
+                        self._telegram_error = "local_failure"
+                    self._status[name] = "failed"
             finally:
                 if self.adapter_status()[name] not in ("failed","cursor_review"):
                     self._state(name,"stopped")
         t = Thread(target=run,name="Skyski-"+name,daemon=False)
         self._workers.append(t)
         t.start()
+        return t
 
     def _email_loop(self):
         dispatcher = EmailDispatcher(self.runtime)
@@ -185,17 +222,18 @@ class UnifiedHost:
                                            kwargs={"poll_interval":0.1},name="Skyski-Email-HTTP",daemon=False)
                 self._http_thread.start()
             if self.telegram is not None:
-                self._worker("telegram",self._telegram_loop)
+                self._telegram_worker = self._worker("telegram",self._telegram_loop)
             return self
         except BaseException:
             self.close()
             raise
 
     def close(self):
-        if self._closed:
-            return
-        self._closed = True
-        self._stop.set()
+        with self._lifecycle:
+            if self._closed:
+                return
+            self._closed = True
+            self._stop.set()
         # Close the private gateway before draining workers. Already accepted
         # work may finish; unknown network delivery is never retried.
         if self._email_server is not None:

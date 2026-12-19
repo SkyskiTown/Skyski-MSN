@@ -1,4 +1,5 @@
 import io
+import os
 import json
 import tempfile
 import unittest
@@ -123,6 +124,26 @@ class ConsoleTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 hidden_password("Password")
             fn.assert_not_called()
+
+    def test_telegram_preflight_is_read_only_and_keeps_secrets_private(self):
+        token="12345:secret-fixture"
+        for url,expected in (("",0),("https://example.invalid/private-path",1)):
+            calls=[]
+            def request(_,method,params,timeout):
+                calls.append((method,params))
+                result={"id":12345,"is_bot":True} if method=="getMe" else {"url":url}
+                return 200,json.dumps({"ok":True,"result":result}).encode()
+            with patch.dict(os.environ,{"TELEGRAM_BOT_TOKEN":token}), \
+                 patch("telegram_bot.TelegramBot._https",request), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main(["--preflight-telegram","12345"]),expected)
+                self.assertEqual(calls,[("getMe",{}),("getWebhookInfo",{})])
+                self.assertNotIn(token,out.getvalue()+err.getvalue())
+                self.assertNotIn("private-path",out.getvalue()+err.getvalue())
+        with patch.dict(os.environ,{"TELEGRAM_BOT_TOKEN":token}), \
+             patch("telegram_bot.TelegramBot._https") as request, redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["--preflight-telegram","999"]),2)
+            request.assert_not_called()
 
     def test_check_config_does_not_create_runtime(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -78,6 +78,23 @@ class BotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             TelegramBot(TOKEN,BOT+1)
 
+    def test_webhook_read_only_validated_without_exposing_details(self):
+        for result,expected in (({"url":""},False),({"url":"https://example.invalid/secret"},True)):
+            api=Api()
+            def call(method,params,timeout):
+                if method=="getWebhookInfo":
+                    return 200,json.dumps({"ok":True,"result":result}).encode()
+                return api(method,params,timeout)
+            bot=TelegramBot(TOKEN,BOT,_request=call)
+            with self.assertRaises(TelegramError):bot.webhook_active()
+            bot.identify()
+            self.assertIs(bot.webhook_active(),expected)
+        for value in (None,{}, {"url":None}):
+            bot=TelegramBot(TOKEN,BOT,_request=lambda m,p,t:(200,json.dumps({"ok":True,"result":
+                       {"id":BOT,"is_bot":True} if m=="getMe" else value}).encode()))
+            bot.identify()
+            with self.assertRaises(TelegramError):bot.webhook_active()
+
     def test_bad_updates_never_advance(self):
         api=Api()
         bot=TelegramBot(TOKEN,BOT,_request=api)

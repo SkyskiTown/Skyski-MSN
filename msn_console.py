@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import CancelledError
 import getpass
+import os
 import sys
 import unicodedata
 import warnings
@@ -10,6 +11,7 @@ from client_config import load_config
 from crosstalk_preflight import check_crosstalk,NEXUS_URL
 from client_runtime import ClientRuntime, EventGap, RuntimeOperationError
 from msnp_wire import ProtocolError
+from telegram_bot import TelegramBot, TelegramError
 
 
 def safe_display(value):
@@ -152,7 +154,27 @@ def main(argv=None):
     mode.add_argument("--check-config", action="store_true", help="Validate only; never connect")
     mode.add_argument("--preflight-crosstalk", action="store_true",
                       help="One credential-free HTTPS Nexus and MSNP9 VER check; no login")
+    mode.add_argument("--preflight-telegram", type=int, metavar="BOT_ID",
+                      help="Read-only getMe and getWebhookInfo using TELEGRAM_BOT_TOKEN; never poll or send")
     args = parser.parse_args(argv)
+    if args.preflight_telegram is not None:
+        if args.config is not None:
+            parser.error("Telegram preflight does not read the MSN configuration")
+        try:
+            bot=TelegramBot(os.environ.get("TELEGRAM_BOT_TOKEN"),args.preflight_telegram)
+        except ValueError:
+            print("Telegram configuration invalid: check local token and bot ID.",file=sys.stderr)
+            return 2
+        try:
+            bot.identify()
+            print("Telegram bot identity verified.")
+            active=bot.webhook_active()
+        except TelegramError as exc:
+            print("Telegram preflight failed: "+exc.reason,file=sys.stderr)
+            return 1
+        print("Webhook: "+("active (long polling unavailable)" if active else "not configured"))
+        print("No updates read, acknowledged or sent. Other pollers and real message delivery: not tested.")
+        return 1 if active else 0
     if args.preflight_crosstalk:
         if args.config is not None:
             parser.error("Preflight does not read a configuration file")
@@ -163,7 +185,7 @@ def main(argv=None):
         print("Authentication and service permission: not tested")
         return 0 if result.ok else 1
     if args.config is None:
-        parser.error("--config is required unless running credential-free preflight")
+        parser.error("--config is required unless running a preflight")
     try:
         config = load_config(args.config)
     except (OSError, ValueError, TypeError, PermissionError):

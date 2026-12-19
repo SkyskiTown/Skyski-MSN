@@ -10,10 +10,14 @@ RETRYABLE_HTTP = frozenset({429,500,502,503,504})
 
 class TelegramError(RuntimeError):
     """Safe error metadata; retryable concerns the connection, not a send."""
-    def __init__(self, code=0, retry_after=0, *, retryable=None):
+    def __init__(self, code=0, retry_after=0, *, retryable=None, reason=None):
         self.code = code
         self.retry_after = retry_after
         self.retryable = code in RETRYABLE_HTTP if retryable is None else retryable
+        self.reason = reason or ({401:"authentication_failed",403:"forbidden",404:"authentication_failed",
+                                   409:"polling_conflict",429:"rate_limited"}.get(code) or
+                                  ("service_unavailable" if code in RETRYABLE_HTTP else
+                                   "network_error" if self.retryable else "response_invalid"))
         super().__init__("Telegram request failed")
 
 
@@ -56,10 +60,10 @@ class TelegramBot:
     def _call(self, method, params, timeout):
         try:
             status, raw = self._request(method, params, timeout)
-        except (ssl.SSLError, PermissionError):
-            # TLS verification and local permission errors cannot safely
-            # be treated as an ordinary timeout or fixed by reconnecting.
-            raise TelegramError() from None
+        except ssl.SSLError:
+            raise TelegramError(reason="tls_error") from None
+        except PermissionError:
+            raise TelegramError(reason="local_permission_error") from None
         except (OSError, http.client.IncompleteRead):
             # A write may already have happened. Only the connection can
             # recover; the caller must never repeat that send.
@@ -104,9 +108,18 @@ class TelegramBot:
         result = self._call("getMe", {}, 15)
         if (not isinstance(result, dict) or result.get("is_bot") is not True
                 or type(result.get("id")) is not int or result["id"] != self.expected_bot_id):
-            raise TelegramError()
+            raise TelegramError(reason="identity_mismatch")
         self._verified = True
         return self.expected_bot_id
+
+    def webhook_active(self):
+        """Read only. Never expose the webhook URL or change queued updates."""
+        if not self._verified:
+            raise TelegramError()
+        result = self._call("getWebhookInfo", {}, 15)
+        if not isinstance(result,dict) or not isinstance(result.get("url"),str):
+            raise TelegramError()
+        return bool(result["url"])
 
     def get_updates(self, offset, *, timeout=5):
         if not self._verified:

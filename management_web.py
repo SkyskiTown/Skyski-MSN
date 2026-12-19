@@ -115,7 +115,8 @@ class ManagementAPI:
                         "connecting_provider":snapshot.connecting_provider,"login":login,
                         "services":[{"provider":p,"account":cfg.account,"auth_endpoint":cfg.profile.auth_endpoint}
                                     for p,cfg in self._configs.items()],
-                        "adapters":self.host.adapter_status()}
+                        "adapters":self.host.adapter_status(),
+                        "telegram_diagnostic":self.host.telegram_diagnostic()}
         if path=="/api/connect":
             _fields(b,("provider","password","confirm_legacy_tcp"))
             provider = b["provider"]
@@ -192,6 +193,10 @@ class ManagementAPI:
                  "data":e.data,"delivery":e.delivery.generation if e.delivery else None,"error":e.error,
                  "display_name":e.display_name,"display_source":e.display_source}
                 for e in batch.records]}
+        if path=="/api/telegram/retry":
+            _fields(b)
+            self.host.retry_telegram()
+            return 202,{"status":"starting"}
         if path=="/api/telegram":
             _fields(b)
             cfg = self.host.telegram

@@ -177,6 +177,14 @@ def check(chromium,screenshot=None):
                         fake.updates=[update(3,"clock fixture",date=int(time.time())+3600)]
                         expect(page.locator("#adapters")).to_contain_text("Telegram 游标待检查",timeout=10000)
                         assert host.adapter_status()["telegram"]=="cursor_review"
+                        expect(page.locator("#telegram-diagnostic")).to_contain_text("系统时钟")
+                        expect(page.locator("#telegram-retry")).to_be_visible()
+                        # Operator fixes the clock/suspicious server batch; the
+                        # same safe ledger is reopened, not cleared or reset.
+                        fake.updates=[]
+                        page.locator("#telegram-retry").click()
+                        expect(page.locator("#adapters")).to_contain_text("运行中",timeout=10000)
+                        expect(page.locator("#telegram-retry")).to_be_hidden()
                         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"),"cursor diagnostic mobile overflow"
                         page.get_by_role("button",name="锁定界面").click()
                         expect(page.locator("#unlock")).to_be_visible()

@@ -293,6 +293,47 @@ class UnifiedTests(unittest.TestCase):
         wait_for(lambda:h.runtime.job_status(EMAIL_ACTOR,job).result(3).status=="sent")
         self.assertEqual([c.provider for c in self.clients],["crosstalk"])
 
+    def test_owner_retries_telegram_conflict_without_reconnecting_msn_or_replaying(self):
+        conflict=Event()
+        class ConflictApi(Api):
+            def __call__(self,method,params,timeout):
+                if method=="getUpdates" and conflict.is_set():
+                    self.calls.append((method,params))
+                    return 409,b'{"ok":false,"description":"private webhook URL / secret fixture"}'
+                return super().__call__(method,params,timeout)
+        self.api=ConflictApi()
+        h,w=self.host(False,True)
+        self.grant_telegram(w)
+        generation=self.connect(h,w)
+        self.assertEqual(w.post("/api/telegram/retry")[0],409)
+        self.assertEqual(w.post("/api/telegram/retry",headers={"Authorization":"Bearer "+ADMIN})[0],401)
+        conflict.set()
+        wait_for(lambda:h.telegram_diagnostic()["retryable"])
+        status=w.post("/api/status")[1]
+        self.assertEqual(status["telegram_diagnostic"],{"reason":"polling_conflict","retryable":True})
+        self.assertNotIn("secret fixture",str(status))
+        self.assertEqual(w.request("/healthz")[0],503)
+        self.clients[-1].events=[("message",PEER,"Fixture","queued during polling conflict")]
+        wait_for(lambda:bool(h.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)))
+        self.assertEqual(h.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)[0].status,"pending")
+        self.assertEqual(w.post("/api/telegram/retry",{"force":True})[0],400)
+        conflict.clear()
+        self.assertEqual(w.post("/api/telegram/retry")[0],202)
+        self.assertEqual(w.post("/api/telegram/retry")[0],409)
+        wait_for(lambda:h.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)[0].status=="sent")
+        self.assertEqual(h.runtime.snapshot().connection.generation,generation)
+        self.assertEqual(len(self.clients),1)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"], ["queued during polling conflict"])
+        self.assertEqual(w.post("/api/status")[1]["telegram_diagnostic"],{"reason":None,"retryable":False})
+        self.assertEqual(w.request("/healthz")[0],200)
+        self.assertEqual(len(h._workers),1)
+
+    def test_disabled_telegram_cannot_start_from_web(self):
+        h,w=self.host(False,False)
+        self.assertEqual(w.post("/api/telegram/retry")[0],409)
+        self.assertEqual(h.telegram_diagnostic(),{"reason":None,"retryable":False})
+        self.assertEqual(self.api.calls,[])
+
     def test_ambiguous_legacy_cursor_pauses_telegram_and_reports_safe_status(self):
         from outbox import _private_file
         self.path.mkdir(mode=0o700)

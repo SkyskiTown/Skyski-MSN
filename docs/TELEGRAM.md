@@ -17,6 +17,12 @@
 
 实际统一宿主启动与配置可见 [统一宿主](UNIFIED-HOST.md)。该入口支持本机 Telegram 授权管理。
 
+## 真实服务诊断与手动恢复
+
+`python msn_console.py --preflight-telegram <Bot数字ID>` 使用私有环境变量 `TELEGRAM_BOT_TOKEN`，只调用 `getMe` 与 `getWebhookInfo`；不获取或确认更新、不发送消息、不修改 webhook。见 [验收步骤](TG-CROSSTALK-ACCEPTANCE.md)。
+
+Web 管理状态区对停止的工作线程提供固定诊断（身份不匹配、认证失败、TLS、HTTP 409 长轮询冲突、响应不合法、游标待核对或本机故障等），不转述服务器错误文本。排查完成且先前工作线程已退出时，可点击“仅重试 Telegram”；该操作不重新登录 CrossTalk，不清除授权、游标或其他队列，不重复派发 unknown。重新打开原 ledger 后仍须重新校验 Bot 身份及游标。正在运行或自动恢复时不允许启动另一工作线程；修改 Token/配置仍须正常停止宿主。不建议反复点击试错、清库、删除 Webhook 或绕过 TLS。
+
 ## 长期休眠、时钟异常与旧数据库升级
 
 - 升级前正常停止整个宿主并备份私人状态目录（包括 telegram.sqlite、outbox.sqlite、identities.sqlite），不要单独删除游标库或降级运行旧代码。Telegram ledger 从 schema 0/1 事务迁移至 2，保留 offset、旧代次 0 的原请求编号及既有投递结果；outbox schema 不变。

@@ -13,6 +13,7 @@ async function api(path,payload={},session=epoch){
 }
 const stateLabels={offline:"离线",connecting:"正在登录",synchronizing:"同步联系人",online:"在线",stopping:"正在停止",stopped:"已停止",disabled:"未启用",configured:"已配置",starting:"正在启动",running:"运行中",recovering:"Telegram 桥接正在自动恢复",cursor_review:"Telegram 游标待检查（已暂停，见部署文档）",failed:"已停止（错误）",authenticated:"已认证"};
 const loginLabels={authentication_failed:"认证未通过，请核对账户及密码",auth_tls_error:"认证 HTTPS 证书或 TLS 验证失败",auth_network_error:"无法连接 HTTPS 认证服务",auth_response_invalid:"认证服务响应不兼容",auth_redirect_blocked:"已阻止认证重定向",auth_challenge_unsupported:"不支持服务器认证挑战",server_rate_limited:"服务器报告限流，请稍后手动重试",server_unavailable:"服务器暂不可用",account_suspended:"服务器报告账户已停用",account_domain_rejected:"服务器拒绝此账户域名",account_not_authorized:"服务器报告账户未获授权",account_verification_required:"服务器要求验证账户",client_update_required:"服务器要求更新客户端",challenge_rejected:"服务器拒绝挑战响应",session_conflict:"服务器报告会话冲突",login_rejected:"服务器拒绝登录",protocol_error:"登录协议不兼容或连接中断",network_error:"网络连接失败",invalid_input:"账户或登录参数无效"};
+const telegramDiagnostics={authentication_failed:"Bot Token 无效或已撤销。请在本机检查配置；如需更换 Token，须正常停止宿主。",forbidden:"Telegram 拒绝请求，请检查 Bot 权限。",polling_conflict:"Telegram 长轮询冲突：检查是否有其他轮询程序或已设置 Webhook。不会自动删除 Webhook。",tls_error:"Telegram HTTPS 证书或 TLS 校验失败；请检查网络与系统证书，不要关闭校验。",local_permission_error:"本机网络权限不足。",identity_mismatch:"Telegram 返回的 Bot 与配置的数字 ID 不一致。请检查 Bot 配置。",response_invalid:"Telegram 返回无法确认的响应；不会自动重发消息。",cursor_review:"系统时钟或旧游标待核对；请先按部署文档处理，不要删除数据库。",local_failure:"本机持久化或运行错误，请核对状态目录权限、可用空间和实例互斥。"};
 const serviceLabels={crosstalk:"CrossTalk（首选）",selfhost:"自建服务（备用）"};
 function ref(){return snapshot?.connection?.generation}
 function renderStatus(data){
@@ -28,6 +29,11 @@ function renderStatus(data){
   if(data.connection)select.value=data.connection.provider;
   showEndpoint();
   $("adapters").replaceChildren(...Object.entries(data.adapters).flatMap(([k,v])=>[node("dt",k==="email"?"Email":"Telegram"),node("dd",stateLabels[v]||v)]));
+  const diagnostic=data.telegram_diagnostic||{};
+  $("telegram-diagnostic").hidden=!diagnostic.reason;
+  $("telegram-diagnostic").textContent=diagnostic.reason?(telegramDiagnostics[diagnostic.reason]||"Telegram 已停止；请先排查故障再重试。 "):"";
+  $("telegram-retry").hidden=!diagnostic.retryable;
+  $("telegram-retry").disabled=busy||!diagnostic.retryable;
   $("connect").disabled=busy||data.state!=="offline"||data.login==="in_progress";
   $("disconnect").disabled=busy||!ref();
   $("service").disabled=busy||data.state!=="offline";
@@ -119,6 +125,7 @@ $("unlock-form").addEventListener("submit",async event=>{
 });
 $("lock").addEventListener("click",lock);
 $("refresh").addEventListener("click",refresh);
+$("telegram-retry").addEventListener("click",()=>{if(snapshot?.telegram_diagnostic?.retryable)action(async session=>{await api("/api/telegram/retry",{},session);feedback("已请求仅重试 Telegram，CrossTalk 连接不受影响。请查看桥接状态。")})});
 $("service").addEventListener("change",showEndpoint);
 $("connection").addEventListener("submit",event=>{
   event.preventDefault();if(busy||!key||snapshot?.state!=="offline"||!$("consent").checked)return;
