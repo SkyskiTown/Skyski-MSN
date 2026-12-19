@@ -2,7 +2,7 @@
 import re
 from dataclasses import dataclass, field
 from msnp_wire import ProtocolError, encode
-from msnp_roster import address
+from msnp_roster import address, UNCONFIRMED, OFFLINE_STATES
 from msnp_login import ServerProfile
 
 @dataclass(frozen=True)
@@ -32,10 +32,27 @@ class Dispatch:
         if self.pending is not None and self.pending[1] not in allowed:
             self.pending_revoked=True
 
+    def invalidate_peer(self,peer):
+        if self.pending is not None and self.pending[1]==peer:
+            self.pending_revoked=True
+
     def eligible(self,peer):
         c=self.roster.contacts.get(peer)
         return (self.roster.state=="online" and not self.roster.changing(peer)
                 and c is not None and c.eligible and self.allowed(peer))
+
+    def outgoing_eligible(self,peer,*,fresh=True):
+        # Incoming invitations are explicit peer actions; only new outgoing
+        # invitations depend on presence. A fresh FL without an ILN gets one
+        # normal server-checked invitation, never a speculative MSG.
+        if not self.eligible(peer):
+            return False
+        c=self.roster.contacts[peer]
+        if c.presence in OFFLINE_STATES:
+            return False
+        if c.presence==UNCONFIRMED:
+            return bool(c.lists & 2) and (not fresh or peer not in self.roster.unconfirmed_attempts)
+        return True
 
     def binding_offer(self,peer):
         c=self.roster.contacts.get(peer)
@@ -46,11 +63,13 @@ class Dispatch:
 
     def request(self,peer):
         peer=address(peer)
-        if self.pending is not None or not self.eligible(peer):
+        if self.pending is not None or not self.outgoing_eligible(peer):
             raise PermissionError("Contact not available or request pending")
         ident=self.roster.next_id()
         self.pending=(ident,peer)
         self.pending_revoked=False
+        if self.roster.contacts[peer].presence==UNCONFIRMED:
+            self.roster.unconfirmed_attempts.add(peer)
         return encode("XFR",ident,"SB")
 
     @staticmethod
@@ -80,12 +99,17 @@ class Dispatch:
             self.pending=None
             revoked=self.pending_revoked
             self.pending_revoked=False
-            if revoked or not self.eligible(peer):
+            if revoked or not self.outgoing_eligible(peer,fresh=False):
                 return [("cancelled",)]
             self.switchboards.destination(a[2])
             return [("outgoing",Invitation(peer,a[2],self.ticket(a[4])))]
         if frame.command.isdigit() and self.pending is not None and a and a[0]==self.pending[0]:
+            revoked=self.pending_revoked
             self.pending=None
             self.pending_revoked=False
-            return [("rejected",)]
-        return self.roster.handle(frame)
+            return [("cancelled" if revoked else "rejected",)]
+        events=self.roster.handle(frame)
+        for event in events:
+            if event[0]=="presence" and event[2] in OFFLINE_STATES:
+                self.invalidate_peer(event[1])
+        return events

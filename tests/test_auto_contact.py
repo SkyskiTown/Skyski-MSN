@@ -197,6 +197,61 @@ class AutoContactWire(unittest.TestCase):
         self.assertEqual(self.opened,[1863,1864,1866,1865,1868])
         self.denied()
 
+    def test_first_telegram_message_after_binding_without_initial_presence(self):
+        self.sb_first=1865
+        self.sb_ports=iter((1868,1867))
+        self.activate()
+        c=next(c for c in self.r.contacts(self.ref).result(5) if c.account==PEER)
+        self.assertEqual(c.presence,"UNK")
+        self.assertTrue(c.in_allow_list)
+        self.assertEqual(self.tg("first message after binding"),1)
+        job=self.r.pending_jobs(ACTOR).result(5)[0]
+        self.assertEqual(self.bridge.dispatch_pending(),0)
+        self.expect(1864,b"XFR 9 SB\r\n")
+        self.assertEqual(self.r.chat_state(self.ref,PEER).result(5),"opening")
+        self.feed(1864,b"XFR 9 SB 8.8.4.4:1865 CKI fixture-sb\r\n")
+        self.expect(1868,f"USR 1 {ACCOUNT} fixture-sb\r\n".encode())
+        self.feed(1868,f"USR 1 OK {ACCOUNT} Bot\r\n".encode())
+        self.expect(1868,f"CAL 2 {PEER}\r\n".encode())
+        self.feed(1868,b"CAL 2 RINGING 123\r\n")
+        self.assertEqual(self.bridge.dispatch_pending(),0)
+        self.assertEqual(self.r.job_status(ACTOR,job.id).result(5).status,"pending")
+        self.feed(1868,f"JOI {PEER} Nick\r\n".encode())
+        wait_for(lambda:self.events("ready"))
+        self.assertEqual(self.bridge.dispatch_pending(),1)
+        payload=text_payload("first message after binding")
+        self.expect(1868,f"MSG 3 A {len(payload)}\r\n".encode()+payload)
+        self.feed(1868,b"ACK 3\r\n")
+        wait_for(lambda:self.r.job_status(ACTOR,job.id).result(5).status=="sent")
+        self.assertEqual(self.bridge.dispatch_pending(),0)
+        self.assertEqual(next(c for c in self.r.contacts(self.ref).result(5)
+                              if c.account==PEER).presence,"UNK")
+
+    def test_offline_invite_failure_waits_for_presence_without_resending(self):
+        self.sb_first=1865
+        self.sb_ports=iter((1868,1867))
+        self.activate()
+        self.assertEqual(self.tg("pending until peer is online"),1)
+        job=self.r.pending_jobs(ACTOR).result(5)[0]
+        self.assertEqual(self.bridge.dispatch_pending(),0)
+        self.expect(1864,b"XFR 9 SB\r\n")
+        self.feed(1864,b"XFR 9 SB 8.8.4.4:1865 CKI fixture-sb\r\n")
+        self.expect(1868,f"USR 1 {ACCOUNT} fixture-sb\r\n".encode())
+        self.feed(1868,f"USR 1 OK {ACCOUNT} Bot\r\n".encode())
+        self.expect(1868,f"CAL 2 {PEER}\r\n".encode())
+        self.feed(1868,b"217 2\r\n")
+        wait_for(lambda:self.r.chat_state(self.ref,PEER).result(5)=="unavailable")
+        self.bridge._open_at.clear()  # prove this is not just the TG retry timer
+        for _ in range(3):
+            self.assertEqual(self.bridge.dispatch_pending(),0)
+            self.assertEqual(self.r.chat_state(self.ref,PEER).result(5),"unavailable")
+        self.assertEqual(self.opened,[1863,1864,1865,1868])
+        self.assertEqual(self.r.job_status(ACTOR,job.id).result(5).status,"pending")
+        self.feed(1864,f"NLN NLN {PEER} Nick 0\r\n".encode())
+        wait_for(lambda:self.r.chat_state(self.ref,PEER).result(5)=="idle")
+        self.assertEqual(self.bridge.dispatch_pending(),0)
+        self.expect(1864,b"XFR 10 SB\r\n")
+
     def test_partial_ack_failure_never_grants(self):
         self.sb_first=1865
         token=self.prepare()

@@ -12,6 +12,9 @@ from msnp_wire import ProtocolError, encode
 LIST_BITS={"FL":1,"AL":2,"BL":4,"RL":8}
 CONTACT_ACTIONS=frozenset(("add","remove","block","unblock"))
 
+# Local-only state: ADD FL succeeded, but no authoritative presence arrived.
+UNCONFIRMED="UNK"
+OFFLINE_STATES=frozenset(("FLN","HDN"))
 STATES=frozenset({"NLN","BSY","IDL","AWY","BRB","PHN","LUN","HDN","FLN"})
 
 def number(value, maximum=10000):
@@ -56,6 +59,7 @@ class Roster:
         self.ping_pending=False
         self.mutation=None
         self.presence_ids={}
+        self.unconfirmed_attempts=set()
 
     def next_id(self):
         self.seq+=1
@@ -156,11 +160,17 @@ class Roster:
             if c is None and len(self.contacts)>=self.max_entries:
                 raise ProtocolError("Contact capacity reached")
             c=c or Contact(peer,peer,0,())
-            groups=(0,) if lst=="FL" and not flags & 1 and 0 in self.groups else c.groups
+            fresh_fl=lst=="FL" and not flags & 1
+            groups=(0,) if fresh_fl and 0 in self.groups else c.groups
+            if fresh_fl:
+                self.unconfirmed_attempts.discard(peer)
             self.contacts[peer]=replace(c,lists=flags|bit,groups=groups,
+                                        presence=UNCONFIRMED if fresh_fl else c.presence,
                                         nickname=nickname if nickname is not None else c.nickname)
         elif c is not None:
             remaining=flags & ~bit
+            if lst=="FL" or not remaining:
+                self.unconfirmed_attempts.discard(peer)
             if remaining:
                 self.contacts[peer]=replace(c,lists=remaining,
                     groups=() if lst=="FL" else c.groups,
@@ -216,6 +226,7 @@ class Roster:
         self.query_ids.clear()
         self.ping_pending=False
         self.presence_ids.clear()
+        self.unconfirmed_attempts.clear()
 
     def _handle(self,f):
         a=f.args
@@ -290,6 +301,7 @@ class Roster:
                 state,acct,nick=a[0],address(a[1]),unquote(a[2])
             if acct in self.contacts:
                 c=self.contacts[acct]
+                self.unconfirmed_attempts.discard(acct)
                 self.contacts[acct]=replace(c,presence=state,nickname=c.nickname if nick is None else nick)
                 return [("presence",acct,state)]
             return []

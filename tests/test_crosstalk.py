@@ -177,6 +177,32 @@ class DirectTests(unittest.TestCase):
         self.client.open_chat(PEER)
         self.expect(1864, b"XFR 8 SB\r\n")
 
+    def test_offline_notification_cancels_pending_xfr_even_after_reappearance(self):
+        self.ready()
+        self.client.open_chat(PEER)
+        self.expect(1864,b"XFR 7 SB\r\n")
+        self.feed(1864,f"FLN {PEER}\r\nNLN NLN {PEER} Nick 0\r\n".encode())
+        self.assertEqual(self.client.poll(),[("presence",PEER,"FLN")])
+        self.assertEqual(self.client.chat_state(PEER),"unavailable")
+        self.assertEqual(self.client.poll(),[("presence",PEER,"NLN")])
+        self.assertEqual(self.client.chat_state(PEER),"waiting")
+        self.feed(1864,f"XFR 7 SB {IP}:1865 CKI fixture-sb-ticket\r\n".encode())
+        self.assertEqual(self.client.poll(),[("cancelled",)])
+        self.assertEqual(self.connected,[1863,1864])
+        self.assertEqual(self.client.chat_state(PEER),"idle")
+        self.client.open_chat(PEER)
+        self.expect(1864,b"XFR 8 SB\r\n")
+
+    def test_explicit_offline_and_hidden_do_not_start_outgoing_invitation(self):
+        self.ready()
+        self.feed(1864,f"FLN {PEER}\r\nNLN HDN {PEER} Nick 0\r\n".encode())
+        for state in ("FLN","HDN"):
+            self.assertEqual(self.client.poll(),[("presence",PEER,state)])
+            self.assertEqual(self.client.chat_state(PEER),"unavailable")
+            with self.assertRaises(PermissionError):
+                self.client.open_chat(PEER)
+            self.assertIsNone(self.client.dispatch.pending)
+
     def test_contact_add_remove_and_server_ack(self):
         self.ready()
         peer="new@example.invalid"

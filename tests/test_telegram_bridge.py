@@ -165,7 +165,8 @@ class BridgeClient(Stub):
         c=self.roster_fixture.get(peer,ContactView(peer,peer,"FLN",False,False,False))
         ident=uuid4().hex
         if action=="add" and not c.blocked:
-            self.roster_fixture[peer]=replace(c,in_contacts=True,in_allow_list=True)
+            self.roster_fixture[peer]=replace(c,in_contacts=True,in_allow_list=True,
+                                               presence=c.presence if c.in_contacts else "UNK")
         elif action=="block" and peer in self.roster_fixture:
             self.roster_fixture[peer]=replace(c,blocked=True,in_allow_list=False)
         elif action=="unblock" and c.blocked:

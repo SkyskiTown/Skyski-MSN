@@ -135,6 +135,7 @@ def check(chromium,screenshot=None):
                         clients[-1].events=[("binding_message",new_peer,"New friend",auto_code,digest)]
                         auto_row=page.locator(".contact").filter(has_text=new_peer)
                         expect(auto_row.get_by_role("button",name="选择",exact=True)).to_be_enabled(timeout=10000)
+                        expect(auto_row).to_contain_text("状态待确认")
                         expect(page.locator("#events")).to_contain_text("binding_chat_enabled",timeout=10000)
                         expect(page.locator("#events")).not_to_contain_text(auto_code)
                         page.once("dialog",lambda dialog:dialog.accept())

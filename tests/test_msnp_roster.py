@@ -54,6 +54,28 @@ class RosterTests(unittest.TestCase):
         self.sync()
         self.assertEqual(self.f("REM","8","FL","18","a@example.invalid"),[("resync_required",)])
         self.assertEqual(self.r.contacts,{})
+    def test_unconfirmed_is_local_only_and_not_an_initial_snapshot_state(self):
+        self.sync()
+        self.r.set_online()
+        self.f("CHG","6","NLN","0")
+        self.assertEqual(self.r.contacts["a@example.invalid"].presence,"FLN")
+        peer="fresh@example.invalid"
+        self.r.begin_change("add",peer)
+        self.f("ADD","7","FL","18",peer,"Fresh")
+        self.assertEqual(self.r.contacts[peer].presence,"UNK")
+        self.f("ADD","8","AL","19",peer,"Fresh")
+        self.r.unconfirmed_attempts.add(peer)
+        self.r.begin_change("add",peer)  # no-op does not reset invitation limit
+        self.assertIn(peer,self.r.unconfirmed_attempts)
+        self.r.begin_change("remove",peer)
+        self.f("REM","9","FL","20",peer)
+        self.assertNotIn(peer,self.r.unconfirmed_attempts)
+        self.assertEqual(self.r.contacts[peer].presence,"FLN")
+        self.f("REM","10","AL","21",peer)
+        self.assertNotIn(peer,self.r.contacts)
+        with self.assertRaises(ProtocolError):
+            self.f("NLN","UNK","a@example.invalid","Alice","0")
+
     def test_empty_snapshot(self):
         self.assertEqual(self.f("SYN","5","1","0","0"),[("synced",)])
         self.assertEqual(self.r.set_online(),b"CHG 6 NLN 0\r\n")

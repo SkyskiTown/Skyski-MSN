@@ -60,7 +60,7 @@ function renderContacts(contacts,generation){
   const els=contacts.map(c=>{
     const row=node("div","","contact");
     const state=c.changing?"变更中":c.blocked?"已屏蔽":c.in_contacts?"联系人":"非好友 / 请求";
-    row.append(node("span",c.display_name+" · "+c.account+" · "+c.presence+" · "+state));
+    row.append(node("span",c.display_name+" · "+c.account+" · "+(c.presence==="UNK"?"状态待确认":c.presence)+" · "+state));
     const controls=node("div","","contact-actions");
     const select=node("button","选择","secondary");select.type="button";select.disabled=!c.eligible||pending;
     select.addEventListener("click",()=>{if(ref()===generation)$("peer").value=c.account});controls.append(select);

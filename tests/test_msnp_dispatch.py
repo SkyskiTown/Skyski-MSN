@@ -34,3 +34,19 @@ class DispatchTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.d.request(self.peer)
         self.assertEqual(self.f("RNG","123","sb.example.invalid:1863","CKI","secret",self.peer,"Peer"),[("ignored",)])
+    def test_unconfirmed_requires_both_memberships_and_local_authorization(self):
+        for lists in (1,5,7):
+            self.roster.contacts[self.peer]=Contact(self.peer,"Peer",lists,(),"UNK")
+            with self.assertRaises(PermissionError):
+                self.d.request(self.peer)
+        self.roster.contacts[self.peer]=Contact(self.peer,"Peer",3,(),"UNK")
+        self.d.allowed=lambda p:False
+        with self.assertRaises(PermissionError):
+            self.d.request(self.peer)
+        self.d.allowed=lambda p:True
+        self.assertEqual(self.d.request(self.peer),b"XFR 5 SB\r\n")
+        self.assertEqual(self.f("217","5"),[("rejected",)])
+        with self.assertRaises(PermissionError):
+            self.d.request(self.peer)
+        self.assertEqual(self.f("NLN","AWY",self.peer,"Peer","0"),[("presence",self.peer,"AWY")])
+        self.assertEqual(self.d.request(self.peer),b"XFR 6 SB\r\n")

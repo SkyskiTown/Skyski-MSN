@@ -13,7 +13,7 @@ import time
 from msnp_connect import authenticate
 from msnp_dispatch import Dispatch
 from msnp_login import ServerProfile
-from msnp_roster import Roster, address
+from msnp_roster import Roster, address, OFFLINE_STATES
 from msnp_session import Switchboard
 from msnp_transport import WireConnection
 from msnp_wire import ProtocolError
@@ -180,7 +180,7 @@ class MsnClient:
         ident,packet,event=self.roster.begin_change(action,peer)
         events=[event]
         if packet is not None or action in ("remove","block"):
-            self.dispatch.invalidate_revoked(self._allowed-{peer})
+            self.dispatch.invalidate_peer(peer)
             events.extend(self._drop(peer))
         if packet is not None:
             try:
@@ -208,9 +208,6 @@ class MsnClient:
         peer = address(peer)
         if not self.online or peer in self.sessions or len(self.sessions) >= 16:
             raise ProtocolError("Chat unavailable")
-        contact = self.roster.contacts.get(peer)
-        if contact is None or contact.presence == "FLN":
-            raise PermissionError("Peer is not online")
         packet = self.dispatch.request(peer)
         try:
             self.ns.send(packet)
@@ -230,10 +227,13 @@ class MsnClient:
             if not chat.session.ready:
                 return "opening"
             return "busy" if chat.session.pending else "ready"
-        if self.roster.contacts[peer].presence == "FLN":
+        if self.dispatch.pending is not None and self.dispatch.pending[1] == peer:
+            if not self.dispatch.pending_revoked:
+                return "opening"
+        if not self.dispatch.outgoing_eligible(peer):
             return "unavailable"
         if self.dispatch.pending is not None:
-            return "opening" if self.dispatch.pending[1] == peer else "waiting"
+            return "waiting"
         return "idle" if len(self.sessions) < 16 else "waiting"
 
     def can_send(self, peer):
@@ -326,7 +326,7 @@ class MsnClient:
                 events.append(event)
             elif kind == "presence":
                 events.append(event)
-                if event[2] == "FLN":
+                if event[2] in OFFLINE_STATES:
                     events.extend(self._drop(event[1]))
         return events
 
