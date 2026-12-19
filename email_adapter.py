@@ -203,22 +203,23 @@ class _Handler(LocalHTTPHandler):
     def do_POST(self):
         if (self.headers.get_all("Host",[]) != ["127.0.0.1:"+str(self.server.server_port)] or
                 self.headers.get_all("Origin")):
+            self.drain_rejected_body(MAX_BODY)
             self._reply(403,{"error":"private gateway only"})
             return
         role = self.server.api.role(self.headers.get("Authorization")) if len(
             self.headers.get_all("Authorization",[])) == 1 else None
         if role is None:
+            self.drain_rejected_body(MAX_BODY)
             self._reply(401,{"error":"unauthorized"})
             return
         try:
             lengths = self.headers.get_all("Content-Length",[])
             if (len(lengths)!=1 or not re.fullmatch(r"[0-9]{1,6}",lengths[0]) or
-                not 0<int(lengths[0])<=MAX_BODY or self.headers.get_all("Transfer-Encoding") or
-                len(self.headers.get_all("Content-Type",[]))!=1 or
-                self.headers.get_content_type()!="application/json"):
+                not 0<int(lengths[0])<=MAX_BODY or self.headers.get_all("Transfer-Encoding")):
                 raise ValueError()
             raw = self.rfile.read(int(lengths[0]))
-            if len(raw)!=int(lengths[0]):
+            if (len(raw)!=int(lengths[0]) or len(self.headers.get_all("Content-Type",[]))!=1
+                    or self.headers.get_content_type()!="application/json"):
                 raise ValueError()
             body = json.loads(raw.decode("utf-8"),object_pairs_hook=_unique,parse_constant=_reject_constant)
         except (ValueError,UnicodeError,RecursionError,socket.timeout):

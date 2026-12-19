@@ -141,6 +141,30 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(w.post("/api/connect",{"provider":"crosstalk","password":"fixture","confirm_legacy_tcp":False})[0],400)
         self.assertFalse(self.clients)
 
+    def test_rejected_small_body_is_drained_without_parsing(self):
+        # Delay the body until after the headers arrive, so it cannot happen
+        # to be buffered by the header parser. Unauthorized data is not parsed.
+        h,w=self.host(True,False)
+        for port,path,headers in [
+            (w.server.server_port,"/api/status",dict(w.post_headers,Authorization="Bearer invalid")),
+            (h.email_address[1],"/v1/im/contacts",{"Authorization":"Bearer invalid","Content-Type":"application/json"}),
+        ]:
+            with self.subTest(port=port):
+                conn=http.client.HTTPConnection("127.0.0.1",port,timeout=5)
+                try:
+                    conn.putrequest("POST",path)
+                    for key,value in headers.items(): conn.putheader(key,value)
+                    conn.putheader("Content-Length","4")
+                    conn.endheaders()
+                    time.sleep(0.08)
+                    conn.send(b"NONE")  # intentionally invalid JSON
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status,401)
+                        response.read()
+                finally:
+                    conn.close()
+        self.assertEqual(w.request("/healthz")[0],200)
+
     def test_loopback_slow_headers_and_body_have_absolute_deadline(self):
         # Single synthetic request at a time, exclusively local; no load test.
         h,w=self.host(True,False)

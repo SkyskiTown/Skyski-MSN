@@ -201,21 +201,23 @@ class _Handler(LocalHTTPHandler):
         # URL. Explicit origin/header prevent cross-site browser submissions.
         if (not self._local() or self.headers.get_all("Origin",[])!=[self._origin] or
                 self.headers.get_all("X-Skyski-Request",[])!=["1"]):
+            self.drain_rejected_body(MAX_BODY)
             self._json(403,{"error":"local_only"})
             return
         auth=self.headers.get_all("Authorization",[])
         if len(auth)!=1 or not self.server.api.authorized(auth[0]):
+            self.drain_rejected_body(MAX_BODY)
             self._json(401,{"error":"unauthorized"})
             return
         try:
             lengths=self.headers.get_all("Content-Length",[])
             if (len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdigit() or
                 len(lengths[0])>6 or not 0<int(lengths[0])<=MAX_BODY or
-                self.headers.get_all("Transfer-Encoding") or
-                len(self.headers.get_all("Content-Type",[]))!=1 or self.headers.get_content_type()!="application/json"):
+                self.headers.get_all("Transfer-Encoding")):
                 raise ValueError()
             raw=self.rfile.read(int(lengths[0]))
-            if len(raw)!=int(lengths[0]):
+            if (len(raw)!=int(lengths[0]) or len(self.headers.get_all("Content-Type",[]))!=1
+                    or self.headers.get_content_type()!="application/json"):
                 raise ValueError()
             body=json.loads(raw.decode("utf-8"),object_pairs_hook=_unique,parse_constant=_reject_constant)
         except (ValueError,UnicodeError,RecursionError,socket.timeout):
