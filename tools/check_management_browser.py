@@ -4,6 +4,7 @@ Requires Playwright and an installed Chromium executable. Uses synthetic
 accounts and fake MSN/Telegram transport; no public network access.
 """
 import argparse
+import hashlib
 from pathlib import Path
 import tempfile
 import sys
@@ -108,11 +109,14 @@ def check(chromium,screenshot=None):
                         expect(page.locator("#identity-auto")).to_be_checked()
                         page.locator("#identity-subject").fill(new_peer)
                         page.get_by_role("button",name="签发绑定码").click()
+                        expect(page.locator("#identity-result")).to_be_visible(timeout=10000)
+                        expect(page.locator("#identity-instructions")).to_contain_text("使用目标身份向桥接账户")
                         expect(page.locator("#identity-instructions")).to_contain_text("服务端确认好友添加")
                         auto_code=page.locator("#identity-code").input_value()
                         auto_dest=(DEST[0],DEST[1],new_peer)
                         digest=host.identities.pending_msn_offer(*auto_dest)
-                        assert digest
+                        assert digest and auto_code.startswith("绑定 ")
+                        assert hashlib.sha256(auto_code.split(" ",1)[1].encode("ascii")).hexdigest()==digest, "Browser proof did not match the current offer"
                         clients[-1].events=[("binding_message",new_peer,"New friend",auto_code,digest)]
                         auto_row=page.locator(".contact").filter(has_text=new_peer)
                         expect(auto_row.get_by_role("button",name="选择",exact=True)).to_be_enabled(timeout=10000)
