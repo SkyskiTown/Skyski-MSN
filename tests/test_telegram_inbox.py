@@ -49,6 +49,8 @@ class InboxTests(unittest.TestCase):
         self.store.close()
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DROP TABLE telegram_inbox")
+            db.execute("DROP INDEX jobs_pending_created")
+            db.execute("ALTER TABLE jobs DROP COLUMN expired_at")
             db.execute("PRAGMA user_version=4")
         self.store=self.open_store()
         self.assertEqual(self.store.status(ACTOR,job.id).status,"pending")
@@ -57,7 +59,7 @@ class InboxTests(unittest.TestCase):
         self.store.finish_inbox(ident,"sent")
         self.assertIsNone(self.body(ident))
         with closing(sqlite3.connect(self.path)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],5)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],6)
 
     def test_scope_claim_once_and_metadata_only(self):
         self.assertIsNone(self.capture())

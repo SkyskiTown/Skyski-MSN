@@ -58,6 +58,10 @@ class WireConnection:
         else:
             self._partial_deadline=None
 
+    @property
+    def has_buffered_input(self):
+        return bool(self.frames) or self._partial_deadline is not None
+
     def check_read_deadline(self,now=None):
         if self.closed:
             raise ProtocolError("Connection closed")

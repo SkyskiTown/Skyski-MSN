@@ -183,6 +183,10 @@ class TextReassembler:
         self._pending={}
         self._retired=OrderedDict()
 
+    @property
+    def has_pending(self):
+        return bool(self._pending)
+
     def clear(self):
         self._pending.clear()
         self._retired.clear()

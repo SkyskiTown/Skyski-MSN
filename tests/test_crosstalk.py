@@ -1,9 +1,13 @@
 """Independent raw-wire fixtures derived from the pinned mirror, not live tests."""
 import socket
+import time
 import unittest
 
 from crosstalk import CrossTalkClient, AUTH_ENDPOINT, DISPATCH_HOST
 from msnp_transport import WireConnection
+from msn_client import IDLE_CHAT_TTL, CAPACITY_IDLE_TTL, MAX_SESSIONS
+from msnp_roster import Contact
+from test_msnp_wire import chunk
 from msnp_wire import ProtocolError, Decoder, Frame, read_text
 from passport_twn import TicketError, parse_ticket
 
@@ -189,6 +193,116 @@ class DirectTests(unittest.TestCase):
         self.feed(1865,f"USR 1 OK {ACCOUNT} Bot\r\n".encode())
         self.client.poll()
         self.expect(1865,f"CAL 2 {peer}\r\n".encode())
+
+    def test_idle_joined_chat_retires_without_disconnect_and_can_reopen(self):
+        self.ready()
+        self.outgoing()
+        self.client.sessions[PEER].last_activity=time.monotonic()-IDLE_CHAT_TTL-1
+        self.assertEqual(self.client.poll(timeout=0),[("closed",PEER)])
+        self.assertTrue(self.client.online)
+        self.assertEqual(self.client.chat_state(PEER),"idle")
+        self.rng()
+        self.client.poll()
+        self.answer(1866)
+        self.assertTrue(self.client.can_send(PEER))
+
+    def test_idle_reap_protects_pending_ack_and_refreshes_activity(self):
+        self.ready()
+        self.outgoing()
+        ident,_=self.client.send_text(PEER,"waiting for ACK")
+        chat=self.client.sessions[PEER]
+        chat.last_activity=time.monotonic()-IDLE_CHAT_TTL-1
+        self.assertEqual(self.client.poll(timeout=0),[])
+        self.assertEqual(self.client.chat_state(PEER),"busy")
+        self.feed(1865,f"ACK {ident}\r\n".encode())
+        self.assertEqual(self.client.poll(),[("sent",PEER,ident)])
+        self.assertEqual(self.client.chat_state(PEER),"ready")
+        self.assertLess(time.monotonic()-chat.last_activity,IDLE_CHAT_TTL)
+
+    def test_idle_reap_protects_partial_tcp_and_segment_assembly(self):
+        self.ready()
+        self.outgoing()
+        chat=self.client.sessions[PEER]
+        ident="{12345678-1234-1234-1234-123456789ABC}"
+        p=chunk(ident,2,b"hello ",first=True).payload
+        raw=f"MSG {PEER} Nick {len(p)}\r\n".encode()+p
+        self.feed(1865,raw[:15])
+        chat.last_activity=time.monotonic()-IDLE_CHAT_TTL-1
+        self.assertEqual(self.client.poll(),[])
+        self.assertTrue(chat.connection.has_buffered_input)
+        self.assertEqual(self.client.poll(timeout=0),[])
+        self.feed(1865,raw[15:])
+        self.assertEqual(self.client.poll(),[])
+        self.assertTrue(chat.session.has_incomplete_message)
+        chat.last_activity=time.monotonic()-IDLE_CHAT_TTL-1
+        self.assertEqual(self.client.poll(timeout=0),[])
+        p=chunk(ident,1,b"world",content=None).payload
+        self.feed(1865,f"MSG {PEER} Nick {len(p)}\r\n".encode()+p)
+        self.assertEqual(self.client.poll(),[("message",PEER,"Nick","hello world")])
+        self.assertFalse(chat.session.has_incomplete_message)
+
+    def test_session_capacity_retires_oldest_and_accepts_new_authorized_invite(self):
+        self.ready()
+        ports=list(range(1865,1865+MAX_SESSIONS+1))
+        for port in ports[2:]:
+            c,s=socket.socketpair()
+            s.settimeout(1)
+            self.sockets[port]=c,s
+            self.addCleanup(c.close);self.addCleanup(s.close)
+        self.sb_ports=iter(ports)
+        peers=[f"capacity{i}@example.invalid" for i in range(len(ports))]
+        # These synthetic contacts are already authorized; every chatting
+        # socket still performs the actual RNG / ANS / IRO handshake.
+        for peer in peers:
+            self.client.roster.contacts[peer]=Contact(peer,"Peer",3,(),"NLN")
+        self.client.set_allowed_peers(peers)
+        for port,peer in zip(ports[:-1],peers[:-1]):
+            self.rng(peer)
+            self.client.poll()
+            self.answer(port,peer)
+        self.assertEqual(len(self.client.sessions),MAX_SESSIONS)
+        self.assertEqual(self.client.chat_state(peers[-1]),"waiting")
+        self.rng(peers[-1])
+        self.assertEqual(self.client.poll(),[])
+        self.assertNotIn(peers[-1],self.client.sessions)
+        self.client.sessions[peers[0]].last_activity=time.monotonic()-CAPACITY_IDLE_TTL-10
+        self.client.sessions[peers[1]].last_activity=time.monotonic()-CAPACITY_IDLE_TTL+10
+        self.rng(peers[-1])
+        self.assertEqual(self.client.poll(),[("closed",peers[0])])
+        self.answer(ports[-1],peers[-1])
+        self.assertEqual(len(self.client.sessions),MAX_SESSIONS)
+        self.assertNotIn(peers[0],self.client.sessions)
+        self.assertEqual(self.client.chat_state(peers[1]),"ready")
+
+    def test_unconfirmed_successful_join_rearms_one_attempt_after_idle_reap(self):
+        self.ready()
+        peer="new@example.invalid"
+        self.client.change_contact("add",peer)
+        self.expect(1864,b"ADD 7 FL new@example.invalid new%40example.invalid\r\n")
+        self.feed(1864,b"ADD 7 FL 2 new@example.invalid New\r\n")
+        self.client.poll()
+        self.expect(1864,b"ADD 8 AL new@example.invalid New\r\n")
+        self.feed(1864,b"ADD 8 AL 3 new@example.invalid New\r\n")
+        self.client.poll()
+        self.client.set_allowed_peers([PEER,peer])
+        self.client.open_chat(peer)
+        self.expect(1864,b"XFR 9 SB\r\n")
+        self.feed(1864,f"XFR 9 SB {IP}:1865 CKI fixture-out\r\n".encode())
+        self.client.poll()
+        self.expect(1865,f"USR 1 {ACCOUNT} fixture-out\r\n".encode())
+        self.invite(peer)
+        self.feed(1865,f"CAL 2 RINGING 123\r\nJOI {peer} Nick\r\n".encode())
+        self.client.poll()
+        self.assertEqual(self.client.poll(),[("ready",peer)])
+        self.assertEqual(self.client.roster.contacts[peer].presence,"UNK")
+        self.client.sessions[peer].last_activity=time.monotonic()-IDLE_CHAT_TTL-1
+        self.assertEqual(self.client.poll(timeout=0),[("closed",peer)])
+        self.assertEqual(self.client.chat_state(peer),"idle")
+        self.client.open_chat(peer)
+        self.expect(1864,b"XFR 10 SB\r\n")
+        self.feed(1864,b"217 10\r\n")
+        self.assertEqual(self.client.poll(),[("rejected",)])
+        self.assertEqual(self.client.chat_state(peer),"unavailable")
 
     def test_incoming_before_xfr_cancels_only_late_outgoing_redirect(self):
         self.ready()

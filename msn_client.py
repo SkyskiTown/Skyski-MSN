@@ -21,6 +21,10 @@ from passport_twn import PassportTicketProvider
 from service_profile import ServiceProfile
 from outbound_policy import DEFAULT_POLICY
 
+MAX_SESSIONS = 16
+IDLE_CHAT_TTL = 300
+CAPACITY_IDLE_TTL = 60
+
 def _resolve(host):
     records = socket.getaddrinfo(host, 1863, socket.AF_INET, socket.SOCK_STREAM)
     return {r[4][0] for r in records}
@@ -45,6 +49,7 @@ class _Chat:
     session: Switchboard
     deadline: float | None
     binding_offer: str | None = field(default=None,repr=False)
+    last_activity: float = field(default_factory=time.monotonic)
 
 
 class MsnClient:
@@ -206,7 +211,7 @@ class MsnClient:
 
     def open_chat(self, peer):
         peer = address(peer)
-        if not self.online or peer in self.sessions or len(self.sessions) >= 16:
+        if not self.online or peer in self.sessions or len(self.sessions) >= MAX_SESSIONS:
             raise ProtocolError("Chat unavailable")
         packet = self.dispatch.request(peer)
         try:
@@ -234,7 +239,7 @@ class MsnClient:
             return "unavailable"
         if self.dispatch.pending is not None:
             return "waiting"
-        return "idle" if len(self.sessions) < 16 else "waiting"
+        return "idle" if len(self.sessions) < MAX_SESSIONS else "waiting"
 
     def can_send(self, peer):
         peer = address(peer)
@@ -255,7 +260,8 @@ class MsnClient:
         ident, packet = chat.session.send(text)
         try:
             chat.connection.send(packet)
-            chat.deadline = time.monotonic() + 30
+            chat.last_activity = time.monotonic()
+            chat.deadline = chat.last_activity + 30
         except ProtocolError:
             # Delivery could have occurred before the transport failure.
             self._drop(peer)
@@ -276,6 +282,34 @@ class MsnClient:
         if chat.binding_offer is not None:
             return []  # No ordinary chat/ready/closed events for proof sockets.
         return [(event[0], peer, *event[1:]) for event in raw]
+
+    def _reap_idle(self, now, *, pressure=False):
+        """Retire only fully idle, joined, ordinary chats.
+
+        At capacity free at most one oldest quiet slot; normal maintenance
+        closes all chats idle past the longer threshold. A socket may have
+        input not yet processed in this poll, so check both buffers and
+        readiness again. Like any TCP close, a later arrival can race it.
+        """
+        events=[]
+        limit=CAPACITY_IDLE_TTL if pressure else IDLE_CHAT_TTL
+        if pressure and len(self.sessions)<MAX_SESSIONS:
+            return events
+        for peer,chat in sorted(self.sessions.items(),key=lambda item:item[1].last_activity):
+            if now-chat.last_activity<limit:
+                break
+            conn=chat.connection
+            if (chat.binding_offer is not None or chat.deadline is not None
+                    or not chat.session.ready or chat.session.pending
+                    or chat.session.has_incomplete_message or conn.closed
+                    or conn.has_buffered_input):
+                continue
+            if select.select([conn.sock],[],[],0)[0]:
+                continue
+            events.extend(self._drop(peer))
+            if pressure:
+                break
+        return events
 
     def _yield_opening_chat(self, peer, chat):
         """Resolve crossed private invitations without replacing a live chat.
@@ -322,7 +356,9 @@ class MsnClient:
                     # message. Remove it before the replacement (including
                     # when at capacity); poll ignores its old ready entries.
                     events.extend(self._drop(peer))
-                if len(self.sessions) >= 16 or not self._accept_binding_invitation(invitation):
+                if kind in ("incoming","outgoing") and len(self.sessions)>=MAX_SESSIONS:
+                    events.extend(self._reap_idle(time.monotonic(),pressure=True))
+                if len(self.sessions) >= MAX_SESSIONS or not self._accept_binding_invitation(invitation):
                     if kind == "outgoing":
                         events.append(("unavailable", peer))
                     continue
@@ -376,8 +412,14 @@ class MsnClient:
         if not self.dispatch.eligible(peer):
             return self._drop(peer)
         events = []
+        chat.last_activity=time.monotonic()
         for event in chat.session.handle(frame):
             kind = event[0]
+            if kind=="ready":
+                # A successfully authenticated join is evidence that the
+                # previous UNK probe worked, not a presence announcement.
+                # Future chats get one normal attempt, even after idle reap.
+                self.roster.unconfirmed_attempts.discard(peer)
             if kind in ("ready", "sent", "unknown"):
                 chat.deadline = None
             events.append(event if kind == "message" else (kind, peer, *event[1:]))
@@ -428,6 +470,8 @@ class MsnClient:
                          if chat.binding_offer is not None else self.dispatch.eligible(peer))
                 if not allowed or (chat.deadline is not None and now >= chat.deadline):
                     events.extend(self._drop(peer))
+            events.extend(self._reap_idle(now))
+            events.extend(self._reap_idle(now,pressure=True))
             if self.online and self._ping_deadline is None and now >= self._next_ping:
                 self.ns.send(self.roster.ping())
                 self._ping_deadline = now + 15

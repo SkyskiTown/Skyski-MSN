@@ -59,6 +59,10 @@ class Switchboard:
         self.pending.clear()
         return [("unknown",i) for i in pending]+[("closed",)]
 
+    @property
+    def has_incomplete_message(self):
+        return self._messages.has_pending
+
     def expire_messages(self):
         self._messages.expire()
 

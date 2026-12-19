@@ -111,6 +111,7 @@ MAX_PENDING_JOBS = 10000
 MAX_PENDING_PER_ACTOR = 1000
 MAX_INBOX_PENDING = 10000
 MAX_INBOX_PER_ACTOR = 1000
+TELEGRAM_OUTBOUND_TTL = 24*60*60
 INBOX_TTL = 24*60*60
 INBOX_HISTORY_TTL = 7*24*60*60
 MAX_INBOX_HISTORY = 10000
@@ -172,7 +173,7 @@ class DurableOutbox:
                 if version in (0,1,2):
                     db.execute("ALTER TABLE jobs ADD COLUMN rejection TEXT CHECK(rejection IS NULL OR rejection IN ('policy_blocked','rate_limited'))")
                     db.execute("PRAGMA user_version=3")
-                elif version not in (3,4,5):
+                elif version not in (3,4,5,6):
                     raise ValueError("Unsupported outbox schema")
                 if version in (0,1,2,3):
                     db.execute("""CREATE TABLE auto_contacts (
@@ -191,8 +192,16 @@ class DurableOutbox:
                     db.execute("CREATE INDEX inbox_scope ON telegram_inbox(provider,account,status)")
                     db.execute("CREATE INDEX inbox_actor ON telegram_inbox(actor,status)")
                     db.execute("PRAGMA user_version=5")
+                if version in (0,1,2,3,4,5):
+                    # Preserve existing status constraints and request IDs;
+                    # expiry is a distinct terminal reason for cancellation.
+                    db.execute("""ALTER TABLE jobs ADD COLUMN expired_at INTEGER
+                        CHECK(expired_at IS NULL OR status='cancelled')""")
+                    db.execute("CREATE INDEX jobs_pending_created ON jobs(status,created_at)")
+                    db.execute("PRAGMA user_version=6")
                 self._recover(db)
                 self._maintain_inbox(db)
+                self._expire_telegram_jobs(db)
                 # A former version/config may have queued content now blocked.
                 # Cancel without network access, before starting any adapter.
                 for row in db.execute("SELECT id,body FROM jobs WHERE status='pending'").fetchall():
@@ -252,7 +261,8 @@ class DurableOutbox:
     @staticmethod
     def _view(row):
         return JobView(*(row[k] for k in ("id","actor","provider","account","peer","request_id",
-                                          "status","created_at","updated_at","rejection")))
+                                          "status","created_at","updated_at")),
+                       rejection="expired" if row["expired_at"] is not None else row["rejection"])
 
     @staticmethod
     def _owned(db, actor, job_id):
@@ -421,6 +431,15 @@ class DurableOutbox:
                    AND g.provider=? AND g.account=? AND g.peer=?""", destination))
 
     @staticmethod
+    def _expire_telegram_jobs(db, now=None):
+        """Never send stale TG text; keep request IDs for crash deduplication."""
+        now=int(time.time()) if now is None else now
+        db.execute("""UPDATE jobs SET status='cancelled',body=NULL,expired_at=?,updated_at=?
+                      WHERE status='pending' AND actor LIKE 'telegram:%'
+                      AND (created_at<=? OR created_at>?)""",
+                   (now,now,now-TELEGRAM_OUTBOUND_TTL,now))
+
+    @staticmethod
     def _maintain_inbox(db):
         now=int(time.time())
         # A backwards clock jump must not extend the lifetime of private text.
@@ -453,6 +472,11 @@ class DurableOutbox:
     def maintain_inbox(self):
         with self._tx() as db:
             self._maintain_inbox(db)
+
+    def maintain_queues(self):
+        with self._tx() as db:
+            self._maintain_inbox(db)
+            self._expire_telegram_jobs(db)
 
     def reconcile_inbox(self, routes):
         """Cancel pending text for removed/disabled receive routes."""
@@ -634,6 +658,7 @@ class DurableOutbox:
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("Invalid job list limit")
         with self._tx() as db:
+            self._expire_telegram_jobs(db)
             return tuple(self._view(row) for row in db.execute(
                 "SELECT * FROM jobs WHERE actor=? AND status='pending' ORDER BY rowid LIMIT ?",
                 (actor_id(actor), limit)))
@@ -653,6 +678,8 @@ class DurableOutbox:
         payload = text_payload(text)
         digest = hashlib.sha256(payload).hexdigest()
         with self._tx() as db:
+            now=int(time.time())
+            self._expire_telegram_jobs(db,now)
             if email_only:
                 grant = self._grant(db, actor, destination)
                 if (not actor.startswith("email:") or grant is None or not grant["enabled"] or
@@ -675,7 +702,7 @@ class DurableOutbox:
                 raise OutboxCapacity("Outbox pending capacity reached")
             if db.execute("SELECT count(*) FROM jobs WHERE actor=? AND status='pending'", (actor,)).fetchone()[0] >= MAX_PENDING_PER_ACTOR:
                 raise OutboxCapacity("Actor pending capacity reached")
-            ident, now = uuid4().hex, int(time.time())
+            ident = uuid4().hex
             db.execute("""INSERT INTO jobs(id,actor,provider,account,peer,request_id,grant_epoch,body,
                          body_digest,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?)""",
                        (ident, actor, *destination, request_id, grant["epoch"], text, digest, now, now))
@@ -686,12 +713,14 @@ class DurableOutbox:
 
     def status(self, actor, job_id):
         with self._tx() as db:
+            self._expire_telegram_jobs(db)
             return self._view(self._owned(db, actor_id(actor), job_key(job_id)))
 
     def list_jobs(self, actor, limit=100):
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("Invalid job list limit")
         with self._tx() as db:
+            self._expire_telegram_jobs(db)
             return tuple(self._view(row) for row in db.execute(
                 "SELECT * FROM jobs WHERE actor=? ORDER BY rowid DESC LIMIT ?",
                 (actor_id(actor), limit)))
@@ -720,6 +749,7 @@ class DurableOutbox:
     def pending_body(self,actor,job_id):
         """Trusted owner-thread preflight; never expose through a user API."""
         with self._tx() as db:
+            self._expire_telegram_jobs(db)
             row=self._owned(db,actor_id(actor),job_key(job_id))
             if row["status"]!="pending":
                 return None
@@ -740,6 +770,8 @@ class DurableOutbox:
         if not isinstance(ref, ConnectionRef):
             raise ValueError("Connection reference required")
         with self._tx() as db:
+            now=int(time.time())
+            self._expire_telegram_jobs(db,now)
             row = self._owned(db, actor, job_id)
             if (row["provider"], row["account"]) != (ref.provider, ref.account):
                 raise PermissionError("Job belongs to a different MSN service/account")
@@ -756,7 +788,7 @@ class DurableOutbox:
                 self._reject_pending(db,job_id,exc.code)
                 return None
             db.execute("""UPDATE jobs SET status='dispatching',body=NULL,connection_generation=?,updated_at=?
-                          WHERE id=?""", (ref.generation, int(time.time()), job_id))
+                          WHERE id=?""", (ref.generation, now, job_id))
             return row["peer"], row["body"]
 
     def submitted(self, actor, job_id, delivery):

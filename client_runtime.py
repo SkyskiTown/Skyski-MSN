@@ -129,7 +129,7 @@ class ClientRuntime:
         self._static_telegram = ()
         self._receiver_bot_id = None
         self._receiver_routes = frozenset()
-        self._next_inbox_maintenance = 0.0
+        self._next_queue_maintenance = 0.0
         self._auto_known = False
         self._active_auto = ()
         self._verified_auto = ()
@@ -843,9 +843,9 @@ class ClientRuntime:
                         # Drop queued argument references promptly; Python
                         # strings cannot be guaranteed erased from memory.
                         cmd.args = ()
-                if self._outbox is not None and time.monotonic()>=self._next_inbox_maintenance:
-                    self._outbox.maintain_inbox()
-                    self._next_inbox_maintenance=time.monotonic()+60
+                if self._outbox is not None and time.monotonic()>=self._next_queue_maintenance:
+                    self._outbox.maintain_queues()
+                    self._next_queue_maintenance=time.monotonic()+60
                 # Interleave polling with commands, even when the queue is busy.
                 if not self._stop.is_set() and not self._poll(manager):
                     fatal = "internal_error"

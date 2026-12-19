@@ -251,6 +251,28 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(b.ledger.offset(),2)
         self.assertEqual(b.poll_updates(),0)
 
+    def test_expired_tg_queue_never_invites_or_sends_and_status_is_explicit(self):
+        self.grant()
+        b=self.bridge()
+        self.api.updates=[update(1,"stale message")]
+        self.assertEqual(b.poll_updates(),1)
+        old=self.runtime.pending_jobs(ACTOR).result(5)[0]
+        self.online()
+        with patch("outbox.TELEGRAM_OUTBOUND_TTL",0):
+            self.assertEqual(b.dispatch_pending(),0)
+            self.assertEqual(self.runtime.job_status(ACTOR,old.id).result(5).rejection,"expired")
+            self.api.updates=[update(2,"/status")]
+            self.assertEqual(b.poll_updates(),0)
+            self.assertIn("待发送已过期（未发送）",self.api.calls[-1][1]["text"])
+            self.assertFalse(any(c[0] in ("open","send") for c in self.clients[0].calls))
+        self.api.updates=[update(3,"fresh message")]
+        self.assertEqual(b.poll_updates(),1)
+        b.dispatch_pending()
+        b.dispatch_pending()
+        wait_for(lambda:self.runtime.list_jobs(ACTOR).result(5)[0].status=="sent")
+        self.assertEqual(self.runtime.job_status(ACTOR,old.id).result(5).rejection,"expired")
+        self.assertEqual([c for c in self.clients[0].calls if c[0]=="send"],[("send",PEER)])
+
     def test_denied_group_bot_command_and_spoofed_chat(self):
         self.grant()
         b=self.bridge()

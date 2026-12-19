@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from connection_manager import ConnectionRef, DeliveryRef, Event
 from msnp_wire import ProtocolError
-from outbox import DurableOutbox
+from outbox import DurableOutbox, TELEGRAM_OUTBOUND_TTL
 
 ACTOR = "email:101"
 OTHER = "telegram:101"
@@ -118,6 +118,82 @@ class OutboxTests(unittest.TestCase):
         self.assertIsNone(self.store.reserve(ACTOR, job.id, REF))
         with closing(sqlite3.connect(self.path)) as db:
             self.assertIsNone(db.execute("SELECT body FROM jobs WHERE id=?", (job.id,)).fetchone()[0])
+
+    def test_telegram_ttl_boundary_clears_body_preserves_id_and_email(self):
+        self.grant(OTHER); self.grant(ACTOR)
+        start=1700000000
+        with patch("outbox.time.time",return_value=start):
+            tg=self.enqueue(actor=OTHER)
+            mail=self.enqueue(actor=ACTOR)
+        with patch("outbox.time.time",return_value=start+TELEGRAM_OUTBOUND_TTL-1):
+            self.assertEqual(self.store.pending_body(OTHER,tg.id),"hello")
+        with patch("outbox.time.time",return_value=start+TELEGRAM_OUTBOUND_TTL):
+            # Reserve is the last boundary; an expired job cannot touch wire.
+            self.assertIsNone(self.store.reserve(OTHER,tg.id,REF))
+            expired=self.store.status(OTHER,tg.id)
+            self.assertEqual((expired.status,expired.rejection),("cancelled","expired"))
+            self.assertEqual(self.store.pending_jobs(OTHER),())
+            self.assertEqual(self.enqueue(actor=OTHER),expired)
+            self.assertEqual(self.store.pending_body(ACTOR,mail.id),"hello")
+            self.assertEqual(self.enqueue(actor=OTHER,request="new").status,"pending")
+        with closing(sqlite3.connect(self.path)) as db:
+            body,expired_at=db.execute("SELECT body,expired_at FROM jobs WHERE id=?",(tg.id,)).fetchone()
+            self.assertIsNone(body)
+            self.assertEqual(expired_at,start+TELEGRAM_OUTBOUND_TTL)
+
+    def test_telegram_expiry_before_enqueue_releases_capacity_and_retains_idempotency(self):
+        self.grant(OTHER)
+        start=1700000000
+        with patch("outbox.MAX_PENDING_PER_ACTOR",1):
+            with patch("outbox.time.time",return_value=start):
+                old=self.enqueue(actor=OTHER)
+            with patch("outbox.time.time",return_value=start+TELEGRAM_OUTBOUND_TTL):
+                fresh=self.enqueue(actor=OTHER,request="new")
+                self.assertEqual(self.store.pending_jobs(OTHER),(fresh,))
+                self.assertEqual(self.enqueue(actor=OTHER).id,old.id)
+                self.assertEqual(self.enqueue(actor=OTHER).rejection,"expired")
+                with self.assertRaises(ProtocolError):
+                    self.enqueue(actor=OTHER,text="different")
+
+    def test_telegram_clock_rollback_and_maintenance_leave_claimed_ack_intact(self):
+        self.grant(OTHER)
+        start=1700000000
+        with patch("outbox.time.time",return_value=start):
+            waiting=self.enqueue(actor=OTHER)
+            sending=self.enqueue(actor=OTHER,request="claimed")
+            self.store.reserve(OTHER,sending.id,REF)
+            d=DeliveryRef(REF,PEER,"delivery-clock")
+            self.store.submitted(OTHER,sending.id,d)
+        with patch("outbox.time.time",return_value=start-1):
+            self.store.maintain_queues()
+            self.assertEqual(self.store.status(OTHER,waiting.id).rejection,"expired")
+            self.assertEqual(self.store.status(OTHER,sending.id).status,"awaiting_ack")
+        with patch("outbox.time.time",return_value=start+TELEGRAM_OUTBOUND_TTL):
+            self.store.record_event(Event(REF,"sent",(PEER,),d))
+            self.assertEqual(self.store.status(OTHER,sending.id).status,"sent")
+            self.assertIsNone(self.store.status(OTHER,sending.id).rejection)
+
+    def test_schema5_upgrade_expires_stale_telegram_only_and_keeps_metadata(self):
+        self.grant(OTHER); self.grant(ACTOR)
+        start=1700000000
+        with patch("outbox.time.time",return_value=start):
+            tg=self.enqueue(actor=OTHER)
+            mail=self.enqueue(actor=ACTOR)
+            self.store.close()
+        # Reconstruct the immediately previous schema (only the new column
+        # and index differ) with existing real grants/jobs and original IDs.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP INDEX jobs_pending_created")
+            db.execute("ALTER TABLE jobs DROP COLUMN expired_at")
+            db.execute("PRAGMA user_version=5")
+        with patch("outbox.time.time",return_value=start+TELEGRAM_OUTBOUND_TTL):
+            self.store=DurableOutbox(self.path)
+            self.addCleanup(self.store.close)
+            self.assertEqual(self.store.status(OTHER,tg.id).rejection,"expired")
+            self.assertEqual(self.enqueue(actor=OTHER).id,tg.id)
+            self.assertEqual(self.store.status(ACTOR,mail.id).status,"pending")
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],6)
 
     def test_revoke_after_claim_does_not_claim_recall(self):
         self.grant()

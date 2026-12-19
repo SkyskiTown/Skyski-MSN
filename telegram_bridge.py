@@ -363,7 +363,8 @@ class TelegramBridge:
         for j in rows:
             parts=j.request_id.split(":")
             label=f"第{parts[2]}代/{parts[3]}" if len(parts)==4 and parts[0]=="tg" else parts[-1]
-            lines.append(f"{label}：{names[j.status]}")
+            status="待发送已过期（未发送）" if j.rejection=="expired" else names[j.status]
+            lines.append(f"{label}：{status}")
         if not rows:
             lines.append("暂无消息")
         incoming=self.runtime.telegram_inbox_history(actor,*binding.destination).result()
