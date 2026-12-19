@@ -39,7 +39,8 @@ def wait_for(predicate, timeout=5):
 class Stub:
     """The real manager calls this injected client only on one owner thread."""
     def __init__(self, profile, account, *, allowed_peers, allow_legacy_tcp,
-                 gate=None, entered=None, fail_poll=None):
+                 gate=None, entered=None, fail_poll=None, max_sessions=16):
+        self.max_sessions = max_sessions
         self.provider = profile.provider
         self.account = account
         self.allowed = allowed_peers

@@ -654,6 +654,20 @@ class DurableOutbox:
             grant = self._grant(db, actor, destination)
             return grant is not None and bool(grant["enabled"])
 
+    def pending_telegram_jobs(self, ref, bot_id):
+        """Oldest authorized pending job per bot/actor/route, all on one read."""
+        if not isinstance(ref, ConnectionRef) or type(bot_id) is not int or not 0 < bot_id < 2**53:
+            raise ValueError("Invalid Telegram connection or bot")
+        with self._tx() as db:
+            self._expire_telegram_jobs(db)
+            return tuple(self._view(row) for row in db.execute("""SELECT * FROM (
+              SELECT j.*,j.rowid AS insertion_order,
+                     row_number() OVER(PARTITION BY j.actor,j.peer ORDER BY j.rowid) AS n
+              FROM jobs j JOIN grants g USING(actor,provider,account,peer)
+              WHERE j.actor LIKE ? AND j.status='pending' AND j.provider=? AND j.account=?
+                    AND g.enabled=1 AND g.epoch=j.grant_epoch
+            ) WHERE n=1 ORDER BY insertion_order""", (f"telegram:{bot_id}.%",ref.provider,ref.account)))
+
     def pending_jobs(self, actor, limit=100):
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("Invalid job list limit")

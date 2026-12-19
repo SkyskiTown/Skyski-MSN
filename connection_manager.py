@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from uuid import uuid4
 from threading import get_ident
 
-from msn_client import MsnClient
+from msn_client import MsnClient, MAX_SESSIONS, validate_max_sessions
 from msnp_roster import address
 from msnp_wire import ProtocolError
 from service_profile import ServiceProfile
@@ -20,10 +20,12 @@ class AccountConfig:
     profile: ServiceProfile
     account: str
     allowed_peers: frozenset = frozenset()
+    max_sessions: int = MAX_SESSIONS
 
     def __post_init__(self):
         if not isinstance(self.profile, ServiceProfile):
             raise ValueError("A validated service profile is required")
+        validate_max_sessions(self.max_sessions)
         account = address(self.account)
         peers = frozenset(address(peer) for peer in self.allowed_peers) - {account}
         object.__setattr__(self, "account", account)
@@ -106,7 +108,8 @@ class ConnectionManager:
             raise PermissionError("Legacy TCP must be explicitly enabled")
         config = self._accounts[provider]
         client = self._factory(config.profile, config.account,
-                               allow_legacy_tcp=True, allowed_peers=config.allowed_peers)
+                               allow_legacy_tcp=True, allowed_peers=config.allowed_peers,
+                               max_sessions=config.max_sessions)
         try:
             client.login(password)
         except BaseException:

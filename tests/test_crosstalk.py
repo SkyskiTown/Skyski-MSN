@@ -242,8 +242,17 @@ class DirectTests(unittest.TestCase):
         self.assertFalse(chat.session.has_incomplete_message)
 
     def test_session_capacity_retires_oldest_and_accepts_new_authorized_invite(self):
+        self.check_capacity(MAX_SESSIONS)
+
+    def test_custom_session_capacity_retires_oldest_and_accepts_new_invite(self):
+        self.client.close()
+        self.client=self.make_client(max_sessions=2)
+        self.addCleanup(self.client.close)
+        self.check_capacity(2)
+
+    def check_capacity(self,capacity):
         self.ready()
-        ports=list(range(1865,1865+MAX_SESSIONS+1))
+        ports=list(range(1865,1865+capacity+1))
         for port in ports[2:]:
             c,s=socket.socketpair()
             s.settimeout(1)
@@ -260,7 +269,7 @@ class DirectTests(unittest.TestCase):
             self.rng(peer)
             self.client.poll()
             self.answer(port,peer)
-        self.assertEqual(len(self.client.sessions),MAX_SESSIONS)
+        self.assertEqual(len(self.client.sessions),capacity)
         self.assertEqual(self.client.chat_state(peers[-1]),"waiting")
         self.rng(peers[-1])
         self.assertEqual(self.client.poll(),[])
@@ -270,7 +279,7 @@ class DirectTests(unittest.TestCase):
         self.rng(peers[-1])
         self.assertEqual(self.client.poll(),[("closed",peers[0])])
         self.answer(ports[-1],peers[-1])
-        self.assertEqual(len(self.client.sessions),MAX_SESSIONS)
+        self.assertEqual(len(self.client.sessions),capacity)
         self.assertNotIn(peers[0],self.client.sessions)
         self.assertEqual(self.client.chat_state(peers[1]),"ready")
 

@@ -528,6 +528,11 @@ class ClientRuntime:
             raise ValueError("Invalid job list limit")
         return self._outbox_submit("pending_jobs", actor_id(actor), limit)
 
+    def pending_telegram_jobs(self, ref, bot_id):
+        if not positive_id(bot_id):
+            raise ValueError("Invalid Telegram bot")
+        return self._outbox_submit("pending_telegram_jobs", self._ref(ref), bot_id)
+
     def revoke_actor(self, actor, provider, account, peer):
         return self._outbox_submit("revoke", actor_id(actor), *self._route(provider, account, peer))
 
@@ -737,6 +742,10 @@ class ClientRuntime:
                 self._receiver_bot_id,self._receiver_routes=bot_id,routes
                 self._outbox.reconcile_inbox(self._receive_routes())
                 result=None
+            elif name=="pending_telegram_jobs":
+                ref,bot_id=args
+                result=() if manager.active!=ref or not manager.online else \
+                    self._outbox.pending_telegram_jobs(ref,bot_id)
             elif name=="pending_telegram_inbox":
                 ref,limit=args
                 result=() if self._receiver_bot_id is None or manager.active!=ref or not manager.online else \

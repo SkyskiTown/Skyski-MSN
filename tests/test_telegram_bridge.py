@@ -231,6 +231,55 @@ class BridgeTests(unittest.TestCase):
         wait_for(lambda:self.runtime.snapshot().state=="online")
         return ref
 
+    def test_pending_dispatch_rotates_bounded_batches(self):
+        bindings=[Binding(USER+i,"crosstalk",DEST[1],f"peer{i:02d}@example.invalid")
+                  for i in range(35)]
+        for b in bindings:
+            actor=b.actor(BOT)
+            self.runtime.grant_actor(actor,*b.destination).result(5)
+            self.runtime.enqueue_job(actor,*b.destination,"fixture","hello").result(5)
+        bridge=self.bridge(bindings)
+        self.online()
+        visited=[]
+        def waiting(ref,peer):
+            visited.append(peer)
+            future=Future()
+            future.set_result("waiting")
+            return future
+        with patch.object(self.runtime,"chat_state",side_effect=waiting), \
+             patch.object(self.runtime,"pending_telegram_jobs",wraps=self.runtime.pending_telegram_jobs) as query:
+            self.assertEqual(bridge.dispatch_pending(),0)
+            self.assertEqual(len(visited),32)
+            self.assertEqual(bridge.dispatch_pending(),0)
+            self.assertEqual(query.call_count,2)
+        peers=[b.peer for b in bindings]
+        self.assertEqual(visited,peers[:32]+peers[32:]+peers[:29])
+        # A small queue also changes starting point after every full pass.
+        for b in bindings[2:]:
+            actor=b.actor(BOT)
+            job=self.runtime.pending_jobs(actor).result(5)[0]
+            self.runtime.cancel_job(actor,job.id).result(5)
+        visited.clear()
+        with patch.object(self.runtime,"chat_state",side_effect=waiting):
+            bridge.dispatch_pending()
+            bridge.dispatch_pending()
+        self.assertEqual(visited,peers[:2]+list(reversed(peers[:2])))
+
+    def test_cycle_shortens_poll_after_progress_and_restores_idle_timeout(self):
+        self.grant()
+        bridge=self.bridge()
+        self.online()
+        self.api.updates=[update(1)]
+        bridge.cycle() # Accept and open.
+        self.assertTrue(bridge._fast_poll)
+        bridge.cycle() # Submit.
+        self.assertTrue(bridge._fast_poll)
+        bridge.cycle() # No more actionable work.
+        self.assertFalse(bridge._fast_poll)
+        bridge.cycle()
+        self.assertEqual([params["timeout"] for method,params in self.api.calls
+                          if method=="getUpdates"],[5,1,1,5])
+
     def test_authorized_updates_dedup_and_actual_runtime_dispatch(self):
         self.grant()
         b=self.bridge()
@@ -713,7 +762,7 @@ class BridgeTests(unittest.TestCase):
         self.api.updates=[update(1000,"previous",date=now)]
         b.poll_updates()
         offsets=[]
-        def get_updates(offset):
+        def get_updates(offset, *, timeout=5):
             nonlocal now
             offsets.append(offset)
             if len(offsets)==1:

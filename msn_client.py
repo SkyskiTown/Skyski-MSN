@@ -21,7 +21,14 @@ from passport_twn import PassportTicketProvider
 from service_profile import ServiceProfile
 from outbound_policy import DEFAULT_POLICY
 
-MAX_SESSIONS = 16
+MAX_SESSIONS = 16  # Default local capacity, not a server quota.
+MAX_CONFIGURED_SESSIONS = 128
+
+def validate_max_sessions(value):
+    if type(value) is not int or not 1 <= value <= MAX_CONFIGURED_SESSIONS:
+        raise ValueError("max_sessions must be an integer between 1 and 128")
+    return value
+
 IDLE_CHAT_TTL = 300
 CAPACITY_IDLE_TTL = 60
 
@@ -63,7 +70,7 @@ class MsnClient:
 
     def __init__(self, profile, account, *, allow_legacy_tcp=False,
                  allowed_peers=(), version="MSNP9",
-                 timeout=5, _resolve_host=None, _connect=None, _https_request=None):
+                 timeout=5, max_sessions=MAX_SESSIONS, _resolve_host=None, _connect=None, _https_request=None):
         if allow_legacy_tcp is not True:
             raise PermissionError("Legacy TCP must be explicitly enabled")
         if not isinstance(profile, ServiceProfile):
@@ -74,6 +81,7 @@ class MsnClient:
         self.account = address(account)
         self.version = version
         self.timeout = timeout
+        self.max_sessions = validate_max_sessions(max_sessions)
         self._allowed = {address(p) for p in allowed_peers} - {self.account}
         self._resolve_host = _resolve_host or _resolve
         self._connector = _connect or WireConnection.connect
@@ -211,7 +219,7 @@ class MsnClient:
 
     def open_chat(self, peer):
         peer = address(peer)
-        if not self.online or peer in self.sessions or len(self.sessions) >= MAX_SESSIONS:
+        if not self.online or peer in self.sessions or len(self.sessions) >= self.max_sessions:
             raise ProtocolError("Chat unavailable")
         packet = self.dispatch.request(peer)
         try:
@@ -239,7 +247,7 @@ class MsnClient:
             return "unavailable"
         if self.dispatch.pending is not None:
             return "waiting"
-        return "idle" if len(self.sessions) < MAX_SESSIONS else "waiting"
+        return "idle" if len(self.sessions) < self.max_sessions else "waiting"
 
     def can_send(self, peer):
         peer = address(peer)
@@ -293,7 +301,7 @@ class MsnClient:
         """
         events=[]
         limit=CAPACITY_IDLE_TTL if pressure else IDLE_CHAT_TTL
-        if pressure and len(self.sessions)<MAX_SESSIONS:
+        if pressure and len(self.sessions)<self.max_sessions:
             return events
         for peer,chat in sorted(self.sessions.items(),key=lambda item:item[1].last_activity):
             if now-chat.last_activity<limit:
@@ -356,9 +364,9 @@ class MsnClient:
                     # message. Remove it before the replacement (including
                     # when at capacity); poll ignores its old ready entries.
                     events.extend(self._drop(peer))
-                if kind in ("incoming","outgoing") and len(self.sessions)>=MAX_SESSIONS:
+                if kind in ("incoming","outgoing") and len(self.sessions)>=self.max_sessions:
                     events.extend(self._reap_idle(time.monotonic(),pressure=True))
-                if len(self.sessions) >= MAX_SESSIONS or not self._accept_binding_invitation(invitation):
+                if len(self.sessions) >= self.max_sessions or not self._accept_binding_invitation(invitation):
                     if kind == "outgoing":
                         events.append(("unavailable", peer))
                     continue

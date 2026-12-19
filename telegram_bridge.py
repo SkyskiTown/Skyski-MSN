@@ -4,6 +4,9 @@ from pathlib import Path
 import sqlite3
 import time
 from collections import OrderedDict, deque
+from bisect import bisect_right
+
+MAX_ROUTE_CHECKS_PER_CYCLE = 32
 
 from client_runtime import RuntimeOperationError
 from msnp_wire import text_payload, ProtocolError
@@ -222,6 +225,10 @@ class TelegramBridge:
         self.ledger = TelegramLedger(ledger_path, self.bot_id)
         self.started = False
         self._open_at = {}
+        self._dispatch_ref = None
+        self._dispatch_cursor = None
+        self._dispatch_progress = False
+        self._fast_poll = False
         self._control_users = OrderedDict()
         self._control_times = deque()
 
@@ -376,7 +383,7 @@ class TelegramBridge:
             lines.append("暂无消息")
         return "\n".join(lines)
 
-    def _get_updates(self,stop,*,retry_reads):
+    def _get_updates(self,stop,*,retry_reads,poll_timeout):
         # Only retry a read/long-poll; the committed offset is unchanged.
         # Direct/manual polls have a bounded short retry budget. The
         # supervised worker instead uses one attempt and exposes recovery
@@ -388,7 +395,7 @@ class TelegramBridge:
             # boundary between attempts.
             offset,mode=self.ledger.poll_cursor()
             try:
-                return mode,self.bot.get_updates(offset)
+                return mode,self.bot.get_updates(offset,timeout=poll_timeout)
             except TelegramError as exc:
                 if attempt==attempts-1 or not exc.retryable or exc.retry_after>60:
                     raise
@@ -399,11 +406,11 @@ class TelegramBridge:
                 else:
                     time.sleep(delay)
 
-    def poll_updates(self,stop=None,*,retry_reads=True):
+    def poll_updates(self,stop=None,*,retry_reads=True,poll_timeout=5):
         self._require()
         if stop is not None and stop.is_set():
             return 0
-        mode,updates = self._get_updates(stop,retry_reads=retry_reads)
+        mode,updates = self._get_updates(stop,retry_reads=retry_reads,poll_timeout=poll_timeout)
         if stop is not None and stop.is_set():
             return 0
         offset,epoch = self.ledger.accept_batch(mode,updates)
@@ -478,22 +485,36 @@ class TelegramBridge:
 
     def dispatch_pending(self,stop=None):
         self._require()
+        self._dispatch_progress = False
+        if stop is not None and stop.is_set():
+            return 0
         self._refresh_dynamic()
         snap = self.runtime.snapshot()
         if snap.state != "online" or snap.connection is None:
             return 0
         ref = snap.connection
+        if ref != self._dispatch_ref:
+            self._dispatch_ref, self._dispatch_cursor = ref, None
+        # One scoped query rather than one query per binding. Only currently
+        # configured routes participate; unknown/stale routes cannot block them.
+        candidates = {}
+        for job in self.runtime.pending_telegram_jobs(ref,self.bot_id).result():
+            destination = job.provider,job.account,job.peer
+            b = self.by_route.get(destination)
+            if b is not None and job.actor == b.actor(self.bot_id):
+                candidates[destination] = (b,job)
+        keys = sorted(candidates)
+        start = bisect_right(keys,self._dispatch_cursor) if self._dispatch_cursor is not None else 0
+        # Rotate even when a route is offline or at capacity, without altering
+        # FIFO within any individual route.
+        ordered = keys[start:]+keys[:start]
         count = 0
-        for b in self.by_user.values():
+        for key in ordered[:MAX_ROUTE_CHECKS_PER_CYCLE]:
             if stop is not None and stop.is_set():
                 break
-            if (b.provider,b.account) != (ref.provider,ref.account):
-                continue
-            actor = b.actor(self.bot_id)
-            jobs = self.runtime.pending_jobs(actor, limit=1000).result()
-            job = next((j for j in jobs if (j.provider,j.account,j.peer)==b.destination), None)
-            if job is None:
-                continue
+            self._dispatch_cursor = key
+            b,job = candidates[key]
+            actor = job.actor
             try:
                 state = self.runtime.chat_state(ref,b.peer).result()
             except RuntimeOperationError as exc:
@@ -509,7 +530,8 @@ class TelegramBridge:
                 if now >= self._open_at.get(key,0):
                     self._open_at[key] = now+30
                     try:
-                        self.runtime.open_job_chat(ref,actor,job.id).result()
+                        if self.runtime.open_job_chat(ref,actor,job.id).result():
+                            self._dispatch_progress = True
                     except RuntimeOperationError as exc:
                         if exc.code not in ("protocol_error","not_allowed"):
                             raise
@@ -520,7 +542,14 @@ class TelegramBridge:
                     if exc.code not in ("protocol_error","not_allowed"):
                         raise
                 else:
-                    count += int(outcome.status in ("awaiting_ack","sent","unknown"))
+                    submitted = outcome.status in ("awaiting_ack","sent","unknown")
+                    count += int(submitted)
+                    self._dispatch_progress |= submitted
+        else:
+            # A full traversal would otherwise start with the same route
+            # every time. Rotate its starting point even for small queues.
+            if ordered and len(ordered) <= MAX_ROUTE_CHECKS_PER_CYCLE:
+                self._dispatch_cursor = ordered[0]
         return count
 
     def forward_messages(self,stop=None):
@@ -566,11 +595,17 @@ class TelegramBridge:
         # Read controls (especially /stop) before claiming pending messages.
         # This respects revocations in the fetched batch, not updates that
         # have not yet reached this worker.
-        self.poll_updates(stop,retry_reads=retry_reads)
-        for phase in (self.dispatch_pending,self.forward_messages):
-            if stop is not None and stop.is_set():
-                return
-            phase(stop)
+        accepted = self.poll_updates(stop,retry_reads=retry_reads,
+                                     poll_timeout=1 if self._fast_poll else 5)
+        if stop is not None and stop.is_set():
+            return
+        self.dispatch_pending(stop)
+        if stop is not None and stop.is_set():
+            return
+        forwarded = self.forward_messages(stop)
+        # Shorten the next long-poll only after useful progress; never busy
+        # poll simply because an unreachable route has pending messages.
+        self._fast_poll = bool(accepted or self._dispatch_progress or forwarded)
 
     def run(self, stop, *, on_state=None):
         """Explicit worker; recover transient Telegram faults only.

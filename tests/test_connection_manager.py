@@ -23,7 +23,8 @@ def accounts():
 
 
 class FakeClient:
-    def __init__(self, profile, account, *, allow_legacy_tcp, allowed_peers):
+    def __init__(self, profile, account, *, allow_legacy_tcp, allowed_peers, max_sessions=16):
+        self.max_sessions = max_sessions
         self.profile = profile
         self.account = account
         self.allowed_peers = allowed_peers
@@ -92,6 +93,18 @@ class ManagerTests(unittest.TestCase):
 
     def connect(self, provider="crosstalk", password="primary-test"):
         return self.manager.connect(provider, password=password, allow_legacy_tcp=True)
+
+    def test_configured_capacity_reaches_selected_client(self):
+        from dataclasses import replace
+        manager=ConnectionManager(replace(self.primary,max_sessions=64),
+                                  replace(self.backup,max_sessions=2),
+                                  _client_factory=lambda *a,**kw:FakeClient(*a,**kw))
+        ref=manager.connect("crosstalk",password="fixture",allow_legacy_tcp=True)
+        self.assertEqual(manager._client.max_sessions,64)
+        manager.disconnect(ref)
+        ref=manager.connect("selfhost",password="fixture",allow_legacy_tcp=True)
+        self.assertEqual(manager._client.max_sessions,2)
+        manager.disconnect(ref)
 
     def test_initial_config_does_not_start_services(self):
         self.assertEqual(self.manager.configured_providers, ("crosstalk", "selfhost"))

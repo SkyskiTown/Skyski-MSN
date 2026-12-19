@@ -21,6 +21,18 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(c.primary.allowed_peers, {"peer@example.invalid"})
         self.assertIsNone(c.backup)
 
+    def test_session_capacity_is_local_validated_per_account(self):
+        self.assertEqual(self.parse(good()).primary.max_sessions,16)
+        for cap in (1,16,64,128):
+            obj=good()
+            obj["crosstalk"]["max_sessions"]=cap
+            self.assertEqual(self.parse(obj).primary.max_sessions,cap)
+        for cap in (0,-1,129,True,False,16.0,"32",None):
+            obj=good()
+            obj["crosstalk"]["max_sessions"]=cap
+            with self.subTest(cap=cap),self.assertRaises(ValueError):
+                self.parse(obj)
+
     def test_optional_backup(self):
         value = good()
         value["selfhost"] = {"account": "backup@example.invalid", "dispatch_host": "backup.example.invalid",

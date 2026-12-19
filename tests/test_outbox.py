@@ -54,6 +54,30 @@ class OutboxTests(unittest.TestCase):
             self.store.cancel(OTHER, job.id)
         self.assertEqual(self.store.list_jobs(OTHER), ())
 
+    def test_pending_telegram_jobs_oldest_per_authorized_route(self):
+        actors=("telegram:123.10","telegram:123.11","telegram:1234.10","email:10")
+        for actor in actors:
+            self.grant(actor)
+            self.enqueue("first",actor=actor)
+            self.enqueue("second",actor=actor)
+        other=("crosstalk",ACCOUNT,"other@example.invalid")
+        backup=("selfhost",ACCOUNT,PEER)
+        other_account=("crosstalk","different@example.invalid",PEER)
+        for i,dest in enumerate((other,backup,other_account)):
+            self.grant(actors[0],dest)
+            self.enqueue(f"route-{i}",actor=actors[0],dest=dest)
+        items=self.store.pending_telegram_jobs(REF,123)
+        self.assertEqual([(j.actor,j.peer,j.request_id) for j in items],
+                         [(actors[0],PEER,"first"),(actors[1],PEER,"first"),
+                          (actors[0],other[2],"route-0")])
+        self.store.revoke(actors[1],*DEST)
+        self.store.cancel(actors[0],items[0].id)
+        items=self.store.pending_telegram_jobs(REF,123)
+        self.assertEqual([(j.actor,j.request_id) for j in items],
+                         [(actors[0],"second"),(actors[0],"route-0")])
+        with patch("outbox.time.time",return_value=items[0].created_at+TELEGRAM_OUTBOUND_TTL):
+            self.assertEqual(self.store.pending_telegram_jobs(REF,123),())
+
     def test_idempotent_request_and_conflicting_reuse(self):
         self.grant()
         job = self.enqueue()

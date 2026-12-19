@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from connection_manager import AccountConfig
+from msn_client import MAX_SESSIONS
 from service_profile import ServiceProfile
 from outbound_policy import OutboundPolicy, DEFAULT_POLICY
 
@@ -41,7 +42,7 @@ def _array(obj, key):
 def _account(obj, provider):
     if not isinstance(obj, dict):
         raise ValueError("Account configuration must be an object")
-    common = {"account", "confirmed_auth_endpoint", "allowed_peers", "approved_redirect_ips"}
+    common = {"account", "confirmed_auth_endpoint", "allowed_peers", "approved_redirect_ips", "max_sessions"}
     backup = {"dispatch_host", "dispatch_port", "notification_port", "switchboard_port",
               "allow_private_network"}
     if set(obj) - (common | (backup if provider == "selfhost" else set())):
@@ -58,7 +59,8 @@ def _account(obj, provider):
         if "dispatch_host" not in obj:
             raise ValueError("Backup dispatch host required")
         profile = ServiceProfile.selfhost(**options, **{k: obj[k] for k in backup if k in obj})
-    return AccountConfig(profile, obj["account"], frozenset(_array(obj, "allowed_peers")))
+    return AccountConfig(profile, obj["account"], frozenset(_array(obj, "allowed_peers")),
+                         max_sessions=obj.get("max_sessions", MAX_SESSIONS))
 
 
 def parse_config(raw):
