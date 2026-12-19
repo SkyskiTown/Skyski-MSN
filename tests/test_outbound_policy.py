@@ -1,4 +1,5 @@
 """Local rules and actual runtime/bridge gates; no public services or real data."""
+from contextlib import closing
 import hashlib
 import http.client
 import json
@@ -117,32 +118,28 @@ class StorePolicyTests(unittest.TestCase):
                 self.assertEqual((job.status,job.rejection),("cancelled","policy_blocked"))
                 self.assertIsNone(store.pending_body(EMAIL_ACTOR,job_id))
             finally:store.close()
-            with sqlite3.connect(path) as con:
+            with closing(sqlite3.connect(path)) as con:
                 self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0],3)
                 self.assertIsNone(con.execute("SELECT body FROM jobs").fetchone()[0])
 
     def test_rule_change_does_not_resurrect_old_job(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"outbox.sqlite"
-            store=DurableOutbox(path)
-            store.grant(EMAIL_ACTOR,*DEST)
-            job=store.enqueue(EMAIL_ACTOR,*DEST,"req","new operator phrase")
-            store.close()
-            store=DurableOutbox(path,outbound_policy=OutboundPolicy(("operator phrase",)))
-            self.assertEqual(store.status(EMAIL_ACTOR,job.id).rejection,"policy_blocked")
-            store.close()
-            store=DurableOutbox(path)
-            self.assertEqual(store.enqueue(EMAIL_ACTOR,*DEST,"req","new operator phrase").status,"cancelled")
-            store.close()
+            with closing(DurableOutbox(path)) as store:
+                store.grant(EMAIL_ACTOR,*DEST)
+                job=store.enqueue(EMAIL_ACTOR,*DEST,"req","new operator phrase")
+            with closing(DurableOutbox(path,outbound_policy=OutboundPolicy(("operator phrase",)))) as store:
+                self.assertEqual(store.status(EMAIL_ACTOR,job.id).rejection,"policy_blocked")
+            with closing(DurableOutbox(path)) as store:
+                self.assertEqual(store.enqueue(EMAIL_ACTOR,*DEST,"req","new operator phrase").status,"cancelled")
 
     def test_new_rejected_body_not_persisted(self):
         with tempfile.TemporaryDirectory() as tmp:
-            store=DurableOutbox(Path(tmp)/"outbox.sqlite")
-            self.addCleanup(store.close)
-            store.grant(EMAIL_ACTOR,*DEST)
-            with self.assertRaises(PolicyRejected):
-                store.enqueue(EMAIL_ACTOR,*DEST,"req","我要杀了你")
-            self.assertEqual(store.list_jobs(EMAIL_ACTOR),())
+            with closing(DurableOutbox(Path(tmp)/"outbox.sqlite")) as store:
+                store.grant(EMAIL_ACTOR,*DEST)
+                with self.assertRaises(PolicyRejected):
+                    store.enqueue(EMAIL_ACTOR,*DEST,"req","我要杀了你")
+                self.assertEqual(store.list_jobs(EMAIL_ACTOR),())
 
 
 class CrossSourcePolicyTests(unittest.TestCase):
