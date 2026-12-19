@@ -174,6 +174,9 @@ class ConnectionManager:
                 self._finish(ref, client.last_close_events)
             raise
 
+    def can_send(self, ref, peer):
+        return self._require(ref).can_send(peer)
+
     def send_text(self, ref, peer, text):
         client = self._require(ref)
         peer = address(peer)

@@ -1,0 +1,63 @@
+# 持久化投递与独立 MSN 授权
+
+本阶段增加 SQLite 出站任务与来源用户的独立发送授权，并接入实际 MSN 客户端后台线程。它不是 Telegram Bot、Email API、Web 身份认证或完整消息历史；这些服务的适配层仍待开发。
+
+## 使用与边界
+
+- 可选启用：`ClientRuntime(primary, backup, outbox_path="private-data/outbox.sqlite")`。先建立仅管理员有权限访问的本地目录。默认不启用数据库，不登录、不启动任何服务。
+- 配置使用不同的 CrossTalk 和自建备用服务账户；一个账号的待处理消息不能切换到另一个服务，哪怕地址相同。
+- 所有数据库访问、授权修改及网络发送由同一个后台线程串行执行。第二个进程/实例不能同时拥有同一个数据库：独立 SQLite 文件的写事务持有唯一所有权，异常退出由操作系统释放锁。不得直接修改数据库、删除正在使用的锁文件或放在不可靠的共享文件系统。
+- POSIX 新文件采用 0600，拒绝已有组/其他用户可访问的数据库或锁文件；Windows 需要管理员设置私人目录 ACL。数据库**并未加密**：待发送正文、联系人、来源标识、投递状态和用于幂等的正文 SHA-256 摘要会落盘。正文在认领/取消时清除，历史元数据保留用于去重；SQLite、安全删除设置和文件权限不等同于对备份、磁盘或旧页的物理擦除。不要把真实数据上传仓库。
+- 待处理记录有限（每来源用户 1000 条、全库 10000 条）；目前终态元数据不自动过期，保留幂等性，后续需按实际运营需求设计归档/保留策略。
+
+## 独立授权
+
+只有未来可信的管理层或认证适配器可以调用这些接口。来源用户标识必须来自已验证的本地用户/Telegram 身份，不接受未经身份验证的客户端自报 actor。管理操作（授权、撤销、实际派发）必须由管理员/可信服务控制。连接引用不是授权令牌，不能将这些运行层方法直接暴露为公网 API。
+
+授权范围是 (来源用户, MSN 服务, MSN 账户, MSN 联系人)。来源命名空间独立，例如 email:42 与 telegram:42 不相同；Email 登录或邮箱使用权限本身不授予 MSN 权限。同时还要求原有 MSN 账户的联系人本地允许名单和服务器联系人状态允许发送。
+
+```python
+# 仅示意接口；此段本身不登录，也不发送任何消息。
+# runtime = ClientRuntime(primary, backup, outbox_path="private-data/outbox.sqlite").start()
+# 以下例子在可信管理端/适配层调用：
+actor = "email:42"
+provider = "crosstalk"
+account = "owner@example.invalid"
+peer = "friend@example.invalid"
+
+# 管理员明确授权这一对象，不是开放整个账户。
+runtime.grant_actor(actor, provider, account, peer).result()
+job = runtime.enqueue_job(actor, provider, account, peer, "source-event-123", "Hello").result()
+print(job.status)  # pending
+```
+
+enqueue 只写入待处理任务。实际登录并完成联系人同步、开聊天、收到 ready 后，可信调度者显式调用 `runtime.dispatch_job(ref, actor, job.id)`，返回最新 JobView。若聊天尚未就绪、忙碌或不在 MSN 允许名单，拒绝派发并保持 pending，不错误标记为已发送。一次 dispatch 开始前会重新校验授权代次。返回的 pending/awaiting_ack/unknown 不能解释为 ACK。
+
+- `job_status(actor, job_id)` 与 `list_jobs(actor, limit=100)`：查询该来源本人任务的状态及路由信息，不返回正文、票据或密码。
+- `cancel_job(actor, job_id)`：取消尚未派发的 pending 任务；对于已开始的任务只返回现有状态，不承诺撤回。
+- `revoke_actor(actor, provider, account, peer)`：原子撤销并取消该范围内所有 pending；重新授权不会复活被撤销的旧任务。已进入网络发送的任务不能召回，等待实际 ACK 或 unknown。
+- 同一来源 request_id 的相同内容/路由只返回原任务，即使终态也不再发送；相同编号换正文、联系人、账户或服务会拒绝。
+
+## 状态与故障处理
+
+```text
+pending --grant revoked/cancel--> cancelled
+   |
+   | current grant + authorized ready chat;
+   | durable reservation committed before writing socket
+   v
+dispatching --> awaiting_ack --> sent (server ACK, not read receipt)
+       |               |
+       +---------------+------> unknown (failure, disconnected, crash)
+```
+
+认领提交后才进行网络写入；数据库状态与外部服务不可能构成一个分布式原子事务。崩溃时任何 dispatching/awaiting_ack 一律变为 unknown，即使可能尚未实际发出；这是避免重复发送的保守选择。待发送 pending 任务保持原状态，不会被自动调度。关闭连接、切换服务或重启都不重投 unknown。明确确认并由用户建立新的独立请求才可重新发送，不能复用原请求编号当重试按钮。
+
+服务器 ACK 状态在后台线程上直接持久化，经服务、账户、联系人、连接代次和投递标识校验，不依赖内存事件游标。没有 ACK 的任务不得被显示为 sent。若数据库写入出错，运行层停止并尝试断开、将未确定投递标为 unknown；下一次成功打开数据库会再次进行恢复。不承诺磁盘故障时保留全部数据。
+
+## 验收范围
+
+- 测试真实 SQLite 文件、单实例锁、完整子进程非正常退出及恢复、来源命名空间和跨账户/服务拒绝、重复请求冲突、撤销再授权、错误 ACK 代次、已发送后不得重投。
+- 测试实际后台客户端的本地 socketpair 原始协议帧、DB 任务通过聊天连接发送并由 ACK 更新状态，重新打开数据库核验。
+- 测试内存事件过期后持久化状态仍可查询、正常退出中的不确定状态和未启用数据库的默认行为。
+- 没有连接 CrossTalk 公共服务，没有真正登录用户账号；没有启动自建服务。此阶段未实现真实 Telegram/Email 接入、管理 UI 身份认证、入站消息持久化或自动调度。

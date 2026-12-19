@@ -163,6 +163,13 @@ class MsnClient:
             self.last_close_events = self.close()
             raise
 
+    def can_send(self, peer):
+        peer = address(peer)
+        if not self.online or not self.dispatch.eligible(peer):
+            return False
+        chat = self.sessions.get(peer)
+        return chat is not None and chat.session.ready and not chat.session.pending and not chat.connection.closed
+
     def send_text(self, peer, text):
         """Enqueue one text message; poll for ACK. Never automatically resend."""
         peer = address(peer)

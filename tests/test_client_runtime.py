@@ -94,6 +94,10 @@ class Stub:
         self.calls.append(("open", peer))
         self.events.append(("ready", peer))
 
+    def can_send(self, peer):
+        self.check()
+        return self.online and peer in self.allowed and self.pending is None
+
     def send_text(self, peer, text):
         self.check()
         if peer not in self.allowed:
@@ -351,7 +355,12 @@ class RuntimeWireTest(unittest.TestCase):
         cvr = b"VER 1 MSNP9\r\nCVR 2 0.1.0 0.1.0 1.0.0000 https://example.invalid/a https://example.invalid/b\r\n"
         feed(1863, cvr+f"XFR 3 NS {ip}:1864 0 {ip}:1863\r\n".encode())
         feed(1864, cvr+f"USR 3 TWN S ct=1,rver=1,wp=FS_40SEC_0_COMPACT,lc=1,id=1\r\nUSR 4 OK {ACCOUNT} Bot 1 0\r\n".encode())
-        r = ClientRuntime(p, b, _manager_factory=manager_factory).start()
+        import tempfile
+        from pathlib import Path
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        db_path = Path(directory.name) / "wire.sqlite"
+        r = ClientRuntime(p, b, _manager_factory=manager_factory, outbox_path=db_path).start()
         self.addCleanup(r.shutdown)
         ref = r.connect("crosstalk", password="fixture-password", allow_legacy_tcp=True).result(5)
         login = f"VER 1 MSNP9 CVR0\r\nCVR 2 0x0409 win 10.0 i386 SkyskiMSN 0.1.0 SkyskiMSN {ACCOUNT}\r\nUSR 3 TWN I {ACCOUNT}\r\n".encode()
@@ -380,6 +389,22 @@ class RuntimeWireTest(unittest.TestCase):
         records = r.events().records
         self.assertEqual(next(e for e in records if e.kind == "sent").delivery, delivery)
         self.assertEqual(next(e for e in records if e.kind == "message").data, (PEER, "Nick", "hello"))
+        actor = "email:wire-test"
+        r.grant_actor(actor, "crosstalk", ACCOUNT, PEER).result(5)
+        job = r.enqueue_job(actor, "crosstalk", ACCOUNT, PEER, "wire-job", "durable").result(5)
+        outcome = r.dispatch_job(ref, actor, job.id).result(5)
+        self.assertEqual(outcome.status, "awaiting_ack")
+        body2 = b"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\ndurable"
+        expect(1865, f"MSG 4 A {len(body2)}\r\n".encode()+body2)
+        feed(1865, b"ACK 4\r\n")
+        wait_for(lambda: r.job_status(actor, job.id).result(5).status == "sent")
+        self.assertEqual(r.dispatch_job(ref, actor, job.id).result(5).status, "sent")
         r.shutdown()
         self.assertEqual(r.snapshot().state, "stopped")
         self.assertTrue(all(client.fileno() == -1 for client, server in pairs.values()))
+        from outbox import DurableOutbox
+        reopened = DurableOutbox(db_path)
+        try:
+            self.assertEqual(reopened.status(actor, job.id).status, "sent")
+        finally:
+            reopened.close()

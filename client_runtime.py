@@ -18,6 +18,7 @@ from connection_manager import AccountConfig, ConnectionManager, ConnectionRef, 
 from msnp_roster import address
 from msnp_wire import ProtocolError, text_payload
 from passport_twn import TicketError
+from outbox import DurableOutbox, actor_id, job_key, request_key, route
 
 
 class RuntimeOperationError(RuntimeError):
@@ -90,7 +91,7 @@ class ClientRuntime:
     """
 
     def __init__(self, primary, backup=None, *, command_capacity=64, event_capacity=2048,
-                 _manager_factory=ConnectionManager):
+                 outbox_path=None, _manager_factory=ConnectionManager):
         if not isinstance(primary, AccountConfig) or primary.profile.provider != "crosstalk":
             raise ValueError("Primary CrossTalk account required")
         if backup is not None and (not isinstance(backup, AccountConfig)
@@ -102,6 +103,8 @@ class ClientRuntime:
             raise ValueError("Invalid event capacity")
         self._primary, self._backup = primary, backup
         self._factory = _manager_factory
+        self._outbox_path = outbox_path
+        self._outbox = None
         self._commands = Queue(command_capacity)
         self._records = deque(maxlen=event_capacity)
         self._sequence = 0
@@ -134,6 +137,9 @@ class ClientRuntime:
 
     def _publish(self, events):
         for event in events:
+            if self._outbox is not None:
+                # Durable outcomes must not depend on an in-memory event cursor.
+                self._outbox.record_event(event)
             self._append(event.kind, event.connection, event.data, event.delivery)
 
     def _state(self, state, connection=None, provider=None, error=None):
@@ -214,6 +220,73 @@ class ClientRuntime:
     def disconnect(self, ref):
         return self._submit("disconnect", self._ref(ref))
 
+    def _outbox_submit(self, name, *args):
+        if self._outbox_path is None:
+            raise RuntimeOperationError("outbox_not_enabled")
+        return self._submit(name, *args)
+
+    def _route(self, provider, account, peer):
+        destination = route(provider, account, peer)
+        configured = self._primary if provider == "crosstalk" else self._backup
+        if configured is None or configured.account != destination[1]:
+            raise PermissionError("MSN service/account not configured")
+        return destination
+
+    # These methods are trusted local adapter operations. The caller MUST
+    # derive actor IDs from authenticated identities and enforce admin access
+    # for grants/dispatch. Connection IDs are not authorization tokens.
+    def grant_actor(self, actor, provider, account, peer):
+        return self._outbox_submit("grant", actor_id(actor), *self._route(provider, account, peer))
+
+    def revoke_actor(self, actor, provider, account, peer):
+        return self._outbox_submit("revoke", actor_id(actor), *self._route(provider, account, peer))
+
+    def enqueue_job(self, actor, provider, account, peer, request_id, text):
+        if not isinstance(text, str) or len(text) > 1200:
+            raise ValueError("Invalid or oversized message")
+        text_payload(text)
+        return self._outbox_submit("enqueue", actor_id(actor), *self._route(provider, account, peer),
+                                   request_key(request_id), text)
+
+    def job_status(self, actor, job_id):
+        return self._outbox_submit("status", actor_id(actor), job_key(job_id))
+
+    def list_jobs(self, actor, limit=100):
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Invalid job list limit")
+        return self._outbox_submit("list_jobs", actor_id(actor), limit)
+
+    def cancel_job(self, actor, job_id):
+        return self._outbox_submit("cancel", actor_id(actor), job_key(job_id))
+
+    def dispatch_job(self, ref, actor, job_id):
+        return self._outbox_submit("dispatch_job", self._ref(ref), actor_id(actor), job_key(job_id))
+
+    def _dispatch_job(self, manager, ref, actor, job_id):
+        job = self._outbox.status(actor, job_id)
+        if ref != manager.active or (job.provider, job.account) != (ref.provider, ref.account):
+            raise PermissionError("Job belongs to a different connection")
+        if job.status != "pending":
+            return job
+        # No durable claim until the existing, locally authorized chat can
+        # send immediately. The owner thread serializes revocation and send.
+        if not manager.can_send(ref, job.peer):
+            raise ProtocolError("Chat is not ready or authorized")
+        reserved = self._outbox.reserve(actor, job_id, ref)
+        if reserved is None:
+            return self._outbox.status(actor, job_id)
+        peer, body = reserved
+        try:
+            delivery, events = manager.send_text(ref, peer, body)
+            self._outbox.submitted(actor, job_id, delivery)
+            self._publish(events)
+        except BaseException:
+            # Claim was committed before the write; even if persistence fails
+            # after transmission, failure or recovery may only mark unknown.
+            self._outbox.ambiguous(actor, job_id)
+            raise
+        return self._outbox.status(actor, job_id)
+
     def _execute(self, manager, cmd):
         name, args = cmd.name, cmd.args
         previous = manager.active
@@ -231,6 +304,10 @@ class ClientRuntime:
                 result = None
             elif name in ("contacts", "open_chat"):
                 result = getattr(manager, name)(*args)
+            elif name in ("grant", "revoke", "enqueue", "status", "list_jobs", "cancel"):
+                result = getattr(self._outbox, name)(*args)
+            elif name == "dispatch_job":
+                result = self._dispatch_job(manager, *args)
             else:
                 raise RuntimeError("Unknown internal command")
         except Exception as exc:
@@ -271,6 +348,8 @@ class ClientRuntime:
         manager = None
         fatal = None
         try:
+            if self._outbox_path is not None:
+                self._outbox = DurableOutbox(self._outbox_path)
             manager = self._factory(self._primary, self._backup)
             self._sync(manager)
             while not self._stop.is_set():
@@ -314,6 +393,12 @@ class ClientRuntime:
                     self._publish(manager.disconnect(manager.active))
                 except BaseException:
                     fatal = "internal_error"
+            if self._outbox is not None:
+                try:
+                    self._outbox.close()
+                except BaseException:
+                    fatal = "internal_error"
+                self._outbox = None
             while True:
                 try:
                     cmd = self._commands.get_nowait()
