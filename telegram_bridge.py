@@ -285,14 +285,14 @@ class TelegramBridge:
 
     def _get_updates(self,offset,stop):
         # Only retry a read/long-poll; the committed offset is unchanged.
-        # A conflict (other poller/webhook), bad token or long rate limit
-        # needs operator intervention rather than an unbounded loop.
+        # Direct/manual polls have a bounded short retry budget. The
+        # supervised worker instead uses one attempt and exposes recovery
+        # state during its interruptible backoff.
         for attempt in range(3):
             try:
                 return self.bot.get_updates(offset)
             except TelegramError as exc:
-                if (attempt==2 or exc.code not in (0,429,500,502,503,504)
-                        or exc.retry_after>60):
+                if attempt==2 or not exc.retryable or exc.retry_after>60:
                     raise
                 delay=max(2**attempt,exc.retry_after)
                 if stop is not None:
@@ -301,12 +301,12 @@ class TelegramBridge:
                 else:
                     time.sleep(delay)
 
-    def poll_updates(self,stop=None):
+    def poll_updates(self,stop=None,*,retry_reads=True):
         self._require()
         if stop is not None and stop.is_set():
             return 0
         offset = self.ledger.offset()
-        updates = self._get_updates(offset,stop)
+        updates = self._get_updates(offset,stop) if retry_reads else self.bot.get_updates(offset)
         self._refresh_dynamic()
         accepted = 0
         for update in updates:
@@ -430,7 +430,9 @@ class TelegramBridge:
             return 0
         ref=snap.connection
         count=0
-        for item in self.runtime.pending_telegram_inbox(ref).result():
+        # Bound each batch so a large inbox cannot indefinitely delay
+        # reading Telegram revocations and new control commands.
+        for item in self.runtime.pending_telegram_inbox(ref,limit=10).result():
             if stop is not None and stop.is_set():
                 break
             claimed=self.runtime.claim_telegram_inbox(ref,item.id).result()
@@ -457,21 +459,64 @@ class TelegramBridge:
             count+=1
         return count
 
-    def cycle(self,stop=None):
+    def cycle(self,stop=None,*,retry_reads=True):
         self._require()
-        for phase in (self.dispatch_pending,self.forward_messages,self.poll_updates,
-                      self.dispatch_pending,self.forward_messages):
+        if stop is not None and stop.is_set():
+            return
+        # Read controls (especially /stop) before claiming pending messages.
+        # This respects revocations in the fetched batch, not updates that
+        # have not yet reached this worker.
+        self.poll_updates(stop,retry_reads=retry_reads)
+        for phase in (self.dispatch_pending,self.forward_messages):
             if stop is not None and stop.is_set():
                 return
             phase(stop)
 
-    def run(self, stop):
-        """Explicit foreground worker; caller handles failures/shutdown."""
-        self._require()
+    def run(self, stop, *, on_state=None):
+        """Explicit worker; recover transient Telegram faults only.
+
+        Keep the same ledger and runtime for the whole recovery. A failed
+        send has already been ended as unknown (or its control offset
+        committed); never repeat it. Permanent API/TLS or local errors
+        propagate to the host rather than being retried.
+        """
+        delay=1
+        recovering=False
+        def state(value):
+            if on_state is not None:
+                on_state(value)
         while not stop.is_set():
-            self.cycle(stop)
-            if stop.wait(0.25):
-                break
+            try:
+                if not self.started:
+                    self.start()
+                    if not recovering and not stop.is_set():
+                        state("running")
+                elif recovering:
+                    # Prove that the configured bot is still the one
+                    # authenticated by Telegram, before resuming its work.
+                    self.bot.identify()
+                if stop.is_set():
+                    break
+                self.cycle(stop,retry_reads=False)
+            except TelegramError as exc:
+                if not exc.retryable:
+                    raise
+                if stop.is_set():
+                    break
+                recovering=True
+                state("recovering")
+                if stop.wait(max(delay,exc.retry_after)):
+                    break
+                delay=min(delay*2,60)
+            else:
+                if stop.is_set():
+                    break
+                if recovering:
+                    state("running")
+                recovering=False
+                delay=1
+                if stop.wait(0.25):
+                    break
 
     def close(self):
         self.started = False

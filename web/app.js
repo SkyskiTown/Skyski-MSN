@@ -11,7 +11,7 @@ async function api(path,payload={},session=epoch){
   if(!res.ok){const err=new Error(data.error||"request_failed");err.data=data;err.status=res.status;throw err}
   return data;
 }
-const stateLabels={offline:"离线",connecting:"正在登录",synchronizing:"同步联系人",online:"在线",stopping:"正在停止",stopped:"已停止",disabled:"未启用",configured:"已配置",starting:"正在启动",running:"运行中",failed:"已停止（错误）",authenticated:"已认证"};
+const stateLabels={offline:"离线",connecting:"正在登录",synchronizing:"同步联系人",online:"在线",stopping:"正在停止",stopped:"已停止",disabled:"未启用",configured:"已配置",starting:"正在启动",running:"运行中",recovering:"Telegram 暂不可用，正在自动恢复",failed:"已停止（错误）",authenticated:"已认证"};
 const serviceLabels={crosstalk:"CrossTalk（首选）",selfhost:"自建服务（备用）"};
 function ref(){return snapshot?.connection?.generation}
 function renderStatus(data){

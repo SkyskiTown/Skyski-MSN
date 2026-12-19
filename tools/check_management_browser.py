@@ -7,6 +7,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import tempfile
+from threading import Event
 import sys
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -25,7 +26,13 @@ from test_unified_host import ManagementFixture,KEY
 
 
 def check(chromium,screenshot=None):
-    fake=Api();clients=[]
+    unavailable=Event()
+    class RecoveryApi(Api):
+        def __call__(self,method,params,timeout):
+            if method in ("getMe","getUpdates") and unavailable.is_set():
+                return 503,b"temporary test outage"
+            return super().__call__(method,params,timeout)
+    fake=RecoveryApi();clients=[]
     with tempfile.TemporaryDirectory() as tmp:
         def runtime(*a,**kw):
             def client(*args,**kwargs):
@@ -50,6 +57,13 @@ def check(chromium,screenshot=None):
                         page.get_by_role("button",name="解锁").click()
                         expect(page.locator("#workspace")).to_be_visible(timeout=10000)
                         expect(page.locator("#state")).to_have_text("离线")
+                        unavailable.set()
+                        expect(page.locator("#adapters")).to_contain_text("正在自动恢复",timeout=10000)
+                        page.set_viewport_size({"width":390,"height":844})
+                        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"),"recovery state mobile overflow"
+                        unavailable.clear()
+                        expect(page.locator("#adapters")).to_contain_text("运行中",timeout=10000)
+                        page.set_viewport_size({"width":1280,"height":850})
                         page.locator("#identity-subject").fill(str(USER))
                         page.get_by_role("button",name="签发绑定码").click()
                         expect(page.locator("#identity-result")).to_be_visible()

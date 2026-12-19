@@ -88,12 +88,50 @@ class BotTests(unittest.TestCase):
             self.assertTrue(context.check_hostname)
             conn.return_value.close.assert_called_once()
 
+    def test_http_recovery_classification_and_cooldown(self):
+        cases=[
+            (503,b"<html>temporary</html>",503,True,0),
+            (429,b'{"ok":false,"parameters":{"retry_after":120}}',429,True,120),
+            (429,b"not json",429,True,5),
+            (429,b'{"ok":false,"parameters":{"retry_after":true}}',429,True,5),
+            (409,b'{"ok":false}',409,False,0),
+            (401,b'{"ok":false}',401,False,0),
+            (403,b'{"ok":false}',403,False,0),
+            (403,b"<html>proxy error</html>",0,False,0),
+            (200,b"invalid",0,False,0),
+            (200,b'{"ok":false}',0,False,0),
+            (302,b'{"ok":false}',302,False,0),
+        ]
+        for status,raw,code,retryable,delay in cases:
+            with self.subTest(status=status,raw=raw):
+                bot=TelegramBot(TOKEN,BOT,_request=lambda *args:(status,raw))
+                with self.assertRaises(TelegramError) as ctx:
+                    bot.identify()
+                self.assertEqual((ctx.exception.code,ctx.exception.retryable,ctx.exception.retry_after),
+                                 (code,retryable,delay))
+
+    def test_tls_error_is_permanent_and_failed_identity_invalidates_bot(self):
+        import ssl
+        api=Api()
+        bot=TelegramBot(TOKEN,BOT,_request=api)
+        bot.identify()
+        with patch.object(bot,"_request",side_effect=ssl.SSLCertVerificationError(TOKEN)):
+            with self.assertRaises(TelegramError) as ctx:
+                bot.identify()
+        self.assertFalse(ctx.exception.retryable)
+        self.assertNotIn(TOKEN,str(ctx.exception))
+        calls=len(api.calls)
+        with self.assertRaises(TelegramError):
+            bot.send_text(USER,"not authorized")
+        self.assertEqual(len(api.calls),calls)
+
     def test_transport_exception_does_not_expose_token(self):
         def failure(*a):
             raise OSError(TOKEN)
         with self.assertRaises(TelegramError) as ctx:
             TelegramBot(TOKEN,BOT,_request=failure).identify()
         self.assertNotIn(TOKEN,str(ctx.exception))
+        self.assertTrue(ctx.exception.retryable)
 
 
 class BridgeClient(Stub):
@@ -276,8 +314,8 @@ class BridgeTests(unittest.TestCase):
         ref=self.online()
         self.emit("disconnect while forwarding")
         original=self.runtime.pending_telegram_inbox
-        def pending_then_disconnect(*args):
-            f=original(*args)
+        def pending_then_disconnect(*args,**kwargs):
+            f=original(*args,**kwargs)
             f.result(5)
             self.runtime.disconnect(ref).result(5)
             return f
@@ -448,6 +486,105 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(b.poll_updates(stop),0)
             self.assertEqual(call.call_count,0)
         self.assertEqual(b.ledger.offset(),2)
+
+    def test_supervised_startup_and_backoff_cap_honor_rate_limit(self):
+        self.grant()
+        b=TelegramBridge(self.runtime,TelegramBot(TOKEN,BOT,_request=self.api),self.path,[self.binding])
+        self.addCleanup(b.close)
+        # Synthetic stop records delays rather than making the suite sleep.
+        class Stop:
+            def __init__(self): self.waits=[]
+            def is_set(self): return len(self.waits)>=10
+            def wait(self,delay):
+                self.waits.append(delay)
+                return self.is_set()
+        stop=Stop()
+        states=[]
+        fail=[TelegramError(503)]*8+[TelegramError(429,120)]
+        with patch.object(b.bot,"identify",side_effect=fail+[BOT]) as identify, \
+                patch.object(b.bot,"get_updates",return_value=[]) as poll:
+            b.run(stop,on_state=states.append)
+        self.assertEqual(stop.waits,[1,2,4,8,16,32,60,60,120,0.25])
+        self.assertEqual(states,["recovering"]*9+["running"])
+        self.assertEqual(identify.call_count,10)
+        self.assertEqual(poll.call_count,1)
+        self.assertTrue(b.started)
+        self.assertEqual(b.ledger.offset(),0)
+
+    def test_recovery_never_repeats_an_ambiguous_msn_to_tg_send(self):
+        self.grant(); b=self.bridge(); self.online()
+        self.emit("ambiguous first")
+        self.emit("pending second")
+        self.api.fail=True
+        states=[]
+        api=self.api
+        class Stop:
+            def __init__(self): self.waits=[]
+            def is_set(self): return len(self.waits)>=2
+            def wait(self,delay):
+                self.waits.append(delay)
+                api.fail=False
+                return self.is_set()
+        stop=Stop()
+        b.run(stop,on_state=states.append)
+        self.assertEqual(stop.waits,[1,0.25])
+        self.assertEqual(states,["recovering","running"])
+        self.assertEqual([p["text"] for m,p in api.calls if m=="sendMessage"],
+                         ["ambiguous first","pending second"])
+        self.assertEqual([r.status for r in self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)],
+                         ["sent","unknown"])
+        self.assertEqual(len([m for m,p in api.calls if m=="getMe"]),2)
+        self.assertEqual(b.forward_messages(),0)
+
+    def test_recovery_does_not_repeat_committed_control_reply(self):
+        self.grant(); b=self.bridge()
+        self.api.updates=[update(1,"/id"),update(2,"later update")]
+        self.api.fail=True
+        api=self.api
+        class Stop:
+            def __init__(self): self.waits=[]
+            def is_set(self): return len(self.waits)>=2
+            def wait(self,delay):
+                self.waits.append(delay)
+                api.fail=False
+                return self.is_set()
+        stop=Stop()
+        b.run(stop)
+        self.assertEqual(b.ledger.offset(),3)
+        self.assertEqual(len([m for m,p in api.calls if m=="sendMessage"]),1)
+        self.assertEqual([j.request_id for j in self.runtime.list_jobs(ACTOR).result(5)],["tg:12345:2"])
+
+    def test_poll_revocation_precedes_pending_dispatch(self):
+        self.grant(); b=self.bridge(); self.online()
+        self.emit("pending MSN text")
+        self.api.updates=[update(1,"pending TG text")]
+        b.poll_updates()
+        self.api.updates=[update(2,"/stop")]
+        b.cycle()
+        self.assertEqual(self.runtime.list_jobs(ACTOR).result(5)[0].status,"cancelled")
+        self.assertEqual(self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)[0].status,"cancelled")
+        self.assertFalse(any(c[0]=="send" for c in self.clients[-1].calls))
+        messages=[p["text"] for m,p in self.api.calls if m=="sendMessage"]
+        self.assertEqual(len(messages),1)
+        self.assertIn("已撤销",messages[0])
+
+    def test_supervised_fatal_error_does_not_retry_and_preserves_offset(self):
+        self.grant(); b=self.bridge()
+        stop=threading.Event()
+        with patch.object(b.bot,"get_updates",side_effect=TelegramError(409)) as poll:
+            with self.assertRaises(TelegramError):
+                b.run(stop)
+            self.assertEqual(poll.call_count,1)
+        self.assertEqual(b.ledger.offset(),0)
+
+    def test_inbox_batch_is_bounded_to_allow_control_polling(self):
+        self.grant(); b=self.bridge(); self.online()
+        for n in range(11):
+            self.emit(f"message {n}")
+        self.assertEqual(b.forward_messages(),10)
+        self.assertEqual(b.forward_messages(),1)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],
+                         [f"message {n}" for n in range(11)])
 
     def test_full_queue_and_oversized_message_are_nonfatal(self):
         self.grant(); b=self.bridge()

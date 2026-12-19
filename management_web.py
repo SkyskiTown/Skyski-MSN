@@ -49,7 +49,7 @@ class ManagementAPI:
 
     def healthy(self):
         return (self.runtime.snapshot().state not in ("new","starting","stopping","stopped")
-                and not any(s in ("failed","stopped") for s in self.host.adapter_status().values()))
+                and all(s in ("running","disabled") for s in self.host.adapter_status().values()))
 
     def _ref(self,b):
         ref = self.runtime.snapshot().connection

@@ -77,7 +77,7 @@ class UnifiedTests(unittest.TestCase):
             return c
         return ClientRuntime(*a,**kw,_manager_factory=lambda p,b:ConnectionManager(p,b,_client_factory=factory))
 
-    def host(self,email=True,telegram=True):
+    def host(self,email=True,telegram=True,*,recovering=False):
         h=UnifiedHost(self.config,self.path,email_keys=(GATEWAY,ADMIN) if email else None,email_port=0,
                       telegram=self.telegram if telegram else None,telegram_token=TOKEN if telegram else None,
                       _runtime_factory=self.runtime_factory,_bot_factory=lambda token,bot:TelegramBot(token,bot,_request=self.api))
@@ -86,7 +86,8 @@ class UnifiedTests(unittest.TestCase):
         if email:
             wait_for(lambda:h.adapter_status()["email"]=="running")
         if telegram:
-            wait_for(lambda:h.adapter_status()["telegram"] in ("running","failed"))
+            expected=("running","failed","recovering") if recovering else ("running","failed")
+            wait_for(lambda:h.adapter_status()["telegram"] in expected)
         web=ManagementFixture(h)
         self.addCleanup(web.close)
         return h,web
@@ -289,6 +290,53 @@ class UnifiedTests(unittest.TestCase):
         self.connect(h,w)
         wait_for(lambda:h.runtime.job_status(EMAIL_ACTOR,job).result(3).status=="sent")
         self.assertEqual([c.provider for c in self.clients],["crosstalk"])
+
+    def test_telegram_startup_recovers_without_restarting_host(self):
+        available=Event()
+        class RecoveryApi(Api):
+            def __call__(self,method,params,timeout):
+                if method=="getMe" and not available.is_set():
+                    self.calls.append((method,params))
+                    return 503,b"temporary gateway failure"
+                return super().__call__(method,params,timeout)
+        self.api=RecoveryApi()
+        h,w=self.host(True,True,recovering=True)
+        self.assertEqual(h.adapter_status()["telegram"],"recovering")
+        self.assertEqual(w.request("/healthz")[0],503)
+        self.assertEqual(w.post("/api/status")[1]["adapters"]["telegram"],"recovering")
+        self.assertEqual(h.adapter_status()["email"],"running")
+        self.grant_telegram(w)
+        gen=self.connect(h,w)
+        self.clients[-1].events=[("message",PEER,"Fixture","queued while Telegram unavailable")]
+        wait_for(lambda:bool(h.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)))
+        self.assertEqual(h.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)[0].status,"pending")
+        available.set()
+        wait_for(lambda:h.adapter_status()["telegram"]=="running",timeout=10)
+        wait_for(lambda:h.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)[0].status=="sent")
+        self.assertEqual(w.request("/healthz")[0],200)
+        self.assertEqual(h.runtime.snapshot().connection.generation,gen)
+        self.assertEqual([c.provider for c in self.clients],["crosstalk"])
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],
+                         ["queued while Telegram unavailable"])
+
+    def test_shutdown_interrupts_long_telegram_rate_limit(self):
+        class ThrottleApi(Api):
+            def __call__(self,method,params,timeout):
+                if method=="getMe":
+                    self.calls.append((method,params))
+                    return 429,b'{"ok":false,"parameters":{"retry_after":3600}}'
+                return super().__call__(method,params,timeout)
+        self.api=ThrottleApi()
+        h,w=self.host(False,True,recovering=True)
+        self.assertEqual(h.adapter_status()["telegram"],"recovering")
+        self.assertEqual(w.request("/healthz")[0],503)
+        closer=Thread(target=h.close)
+        closer.start()
+        closer.join(5)
+        self.assertFalse(closer.is_alive(),"shutdown must interrupt recovery wait")
+        self.assertEqual(h.adapter_status()["telegram"],"stopped")
+        self.assertEqual(len(self.api.calls),1)
+        self.assertEqual(self.clients,[])
 
     def test_telegram_worker_failure_preserves_inbox_until_host_restart(self):
         class IdentifyFailure(Api):

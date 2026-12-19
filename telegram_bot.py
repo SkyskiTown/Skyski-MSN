@@ -5,10 +5,15 @@ import re
 import ssl
 
 
+RETRYABLE_HTTP = frozenset({429,500,502,503,504})
+
+
 class TelegramError(RuntimeError):
-    def __init__(self, code=0, retry_after=0):
+    """Safe error metadata; retryable concerns the connection, not a send."""
+    def __init__(self, code=0, retry_after=0, *, retryable=None):
         self.code = code
         self.retry_after = retry_after
+        self.retryable = code in RETRYABLE_HTTP if retryable is None else retryable
         super().__init__("Telegram request failed")
 
 
@@ -51,24 +56,51 @@ class TelegramBot:
     def _call(self, method, params, timeout):
         try:
             status, raw = self._request(method, params, timeout)
-            if not isinstance(raw, bytes) or len(raw) > 4*1024*1024:
-                raise TelegramError()
-            obj = json.loads(raw)
-            if not isinstance(obj, dict):
-                raise TelegramError()
-            if status != 200 or obj.get("ok") is not True:
-                details = obj.get("parameters")
-                delay = details.get("retry_after", 0) if isinstance(details, dict) else 0
-                delay = delay if type(delay) is int and 0 <= delay <= 86400 else 0
-                raise TelegramError(status if type(status) is int else 0, delay)
-            return obj["result"]
-        except TelegramError:
-            raise
+        except (ssl.SSLError, PermissionError):
+            # TLS verification and local permission errors cannot safely
+            # be treated as an ordinary timeout or fixed by reconnecting.
+            raise TelegramError() from None
+        except (OSError, http.client.IncompleteRead):
+            # A write may already have happened. Only the connection can
+            # recover; the caller must never repeat that send.
+            raise TelegramError(retryable=True) from None
         except Exception:
             # http.client exceptions can include the URL (which has the token).
             raise TelegramError() from None
+        if type(status) is not int or not 100<=status<=599:
+            raise TelegramError()
+        obj = None
+        if isinstance(raw,bytes) and len(raw)<=4*1024*1024:
+            try:
+                decoded=json.loads(raw)
+                if isinstance(decoded,dict):
+                    obj=decoded
+            except (ValueError,UnicodeError,RecursionError):
+                pass
+        # A proxy/server can return a temporary 5xx or 429 with an HTML
+        # body, so classify the HTTP status before checking the JSON.
+        if status in RETRYABLE_HTTP:
+            details=obj.get("parameters") if obj is not None else None
+            delay=details.get("retry_after",0) if isinstance(details,dict) else 0
+            delay=delay if type(delay) is int and 0<=delay<=86400 else 0
+            # An HTTP 429 without a valid delay still gets a conservative
+            # cooldown instead of a rapid retry.
+            raise TelegramError(status,max(delay,5) if status==429 else delay)
+        if obj is None:
+            raise TelegramError()
+        if status!=200:
+            # Only a structured Telegram error may be treated as a
+            # definitive private-chat rejection (403). Fail closed on
+            # malformed/proxy replies, including redirects and bad tokens.
+            if obj.get("ok") is not False:
+                raise TelegramError()
+            raise TelegramError(status)
+        if obj.get("ok") is not True or "result" not in obj:
+            raise TelegramError()
+        return obj["result"]
 
     def identify(self):
+        self._verified = False
         result = self._call("getMe", {}, 15)
         if (not isinstance(result, dict) or result.get("is_bot") is not True
                 or type(result.get("id")) is not int or result["id"] != self.expected_bot_id):

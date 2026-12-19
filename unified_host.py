@@ -3,6 +3,7 @@
 No MSN login occurs at startup. Optional adapters require explicit local
 configuration. No public management or MSN server listener is created.
 """
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -64,7 +65,8 @@ class UnifiedHost:
 
     Adapters run independently so a slow Telegram HTTPS response cannot stop
     MSNP polling or Email. The runtime owns all MSN sends and the outbox.
-    Failed adapters stop instead of entering a retry loop; failure is observable.
+    Telegram transient failures enter interruptible backoff; permanent
+    failures stop the relevant adapter and are observable.
     """
     def __init__(self,config,state_dir,*,email_keys=None,email_port=8765,
                  telegram=None,telegram_token=None,_runtime_factory=ClientRuntime,
@@ -139,10 +141,9 @@ class UnifiedHost:
 
     def _telegram_loop(self):
         self._state("telegram","starting")
-        with TelegramBridge(self.runtime,self.bot,self.folder/"telegram.sqlite",self.telegram.bindings,
-                            identity_book=self.identities) as bridge:
-            self._state("telegram","running")
-            bridge.run(self._stop)
+        with closing(TelegramBridge(self.runtime,self.bot,self.folder/"telegram.sqlite",self.telegram.bindings,
+                                    identity_book=self.identities)) as bridge:
+            bridge.run(self._stop,on_state=lambda state:self._state("telegram",state))
 
     def start(self):
         if self._started or self._closed:
