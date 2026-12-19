@@ -18,7 +18,7 @@ from connection_manager import AccountConfig, ConnectionManager, ConnectionRef, 
 from msnp_roster import address
 from msnp_wire import ProtocolError, text_payload
 from passport_twn import TicketError
-from outbox import DurableOutbox, actor_id, job_key, request_key, route
+from outbox import DurableOutbox, RevisionConflict, actor_id, job_key, request_key, route
 
 
 class RuntimeOperationError(RuntimeError):
@@ -72,6 +72,8 @@ def _error_code(exc):
         return "authentication_failed"
     if isinstance(exc, PermissionError):
         return "not_allowed"
+    if isinstance(exc, RevisionConflict):
+        return "conflict"
     if isinstance(exc, ProtocolError):
         return "protocol_error"
     if isinstance(exc, OSError):
@@ -252,11 +254,40 @@ class ClientRuntime:
     def revoke_actor(self, actor, provider, account, peer):
         return self._outbox_submit("revoke", actor_id(actor), *self._route(provider, account, peer))
 
+    def email_snapshot(self):
+        return self._outbox_submit("email_snapshot")
+
+    def grant_version(self, actor):
+        return self._outbox_submit("grant_version", actor_id(actor))
+
+    def email_grant(self, actor, provider, account, peer, allowed, version, revision):
+        return self._outbox_submit("email_grant", actor_id(actor), *self._route(provider, account, peer),
+                                   allowed, version, revision)
+
+    def revoke_all(self, actor):
+        return self._outbox_submit("revoke_all", actor_id(actor))
+
+    def email_contacts(self, actor):
+        return self._outbox_submit("email_contacts", actor_id(actor))
+
+    def email_history(self, actor, provider, account, peer, limit=50):
+        return self._outbox_submit("email_history", actor_id(actor), *self._route(provider, account, peer), limit)
+
+    def pending_email(self, ref):
+        return self._outbox_submit("pending_email", self._ref(ref))
+
     def enqueue_job(self, actor, provider, account, peer, request_id, text):
         if not isinstance(text, str) or len(text) > 1200:
             raise ValueError("Invalid or oversized message")
         text_payload(text)
         return self._outbox_submit("enqueue", actor_id(actor), *self._route(provider, account, peer),
+                                   request_key(request_id), text)
+
+    def email_enqueue(self, actor, provider, account, peer, request_id, text):
+        if not isinstance(text, str) or len(text) > 1200:
+            raise ValueError("Invalid or oversized message")
+        text_payload(text)
+        return self._outbox_submit("email_enqueue", actor_id(actor), *self._route(provider, account, peer),
                                    request_key(request_id), text)
 
     def job_status(self, actor, job_id):
@@ -270,8 +301,26 @@ class ClientRuntime:
     def cancel_job(self, actor, job_id):
         return self._outbox_submit("cancel", actor_id(actor), job_key(job_id))
 
+    def open_job_chat(self, ref, actor, job_id):
+        return self._outbox_submit("open_job_chat", self._ref(ref), actor_id(actor), job_key(job_id))
+
     def dispatch_job(self, ref, actor, job_id):
         return self._outbox_submit("dispatch_job", self._ref(ref), actor_id(actor), job_key(job_id))
+
+    def _open_job_chat(self, manager, ref, actor, job_id):
+        # Check pending state and source authorization on the same owner
+        # thread as revocation, before sending even a chat invitation.
+        job = self._outbox.status(actor, job_id)
+        if ref != manager.active or (job.provider, job.account) != (ref.provider, ref.account):
+            raise PermissionError("Job belongs to a different connection")
+        if job.status != "pending":
+            return False
+        if not self._outbox.granted(actor,job.provider,job.account,job.peer):
+            return False
+        if manager.chat_state(ref,job.peer) != "idle":
+            return False
+        manager.open_chat(ref,job.peer)
+        return True
 
     def _dispatch_job(self, manager, ref, actor, job_id):
         job = self._outbox.status(actor, job_id)
@@ -315,8 +364,12 @@ class ClientRuntime:
                 result = None
             elif name in ("contacts", "open_chat", "chat_state"):
                 result = getattr(manager, name)(*args)
-            elif name in ("grant", "granted", "revoke", "enqueue", "status", "list_jobs", "pending_jobs", "cancel"):
+            elif name in ("grant", "granted", "revoke", "enqueue", "status", "list_jobs", "pending_jobs", "cancel",
+                          "email_snapshot", "grant_version", "email_grant", "revoke_all",
+                          "email_contacts", "email_history", "email_enqueue", "pending_email"):
                 result = getattr(self._outbox, name)(*args)
+            elif name == "open_job_chat":
+                result = self._open_job_chat(manager, *args)
             elif name == "dispatch_job":
                 result = self._dispatch_job(manager, *args)
             else:
@@ -361,6 +414,10 @@ class ClientRuntime:
         try:
             if self._outbox_path is not None:
                 self._outbox = DurableOutbox(self._outbox_path)
+                self._outbox.configure_email_routes(
+                    (cfg.profile.provider,cfg.account,peer)
+                    for cfg in (self._primary,self._backup) if cfg is not None
+                    for peer in cfg.allowed_peers)
             manager = self._factory(self._primary, self._backup)
             self._sync(manager)
             while not self._stop.is_set():

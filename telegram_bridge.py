@@ -207,7 +207,7 @@ class TelegramBridge:
                 if now >= self._open_at.get(key,0):
                     self._open_at[key] = now+30
                     try:
-                        self.runtime.open_chat(ref,b.peer).result()
+                        self.runtime.open_job_chat(ref,actor,job.id).result()
                     except RuntimeOperationError as exc:
                         if exc.code not in ("protocol_error","not_allowed"):
                             raise

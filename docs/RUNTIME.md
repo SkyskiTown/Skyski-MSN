@@ -1,6 +1,6 @@
 # 客户端后台运行与本地联调入口
 
-本阶段仅实现客户端控制接口及本地诊断程序。**启动运行层或检查配置不会连接任何 MSN 服务，也不启动服务器、Web 监听或备用服务。** 真实公共服务尚未联调。客户端、Windows GUI 与后续 Linux Web/Telegram/Email 会共用这些接口；后者仍待开发。
+本阶段仅实现客户端控制接口及本地诊断程序。**启动运行层或检查配置不会连接任何 MSN 服务，也不启动服务器、Web 监听或备用服务。** 真实公共服务尚未联调。Windows GUI 与 Linux Web 仍待开发；Telegram 和 Email 适配器已使用这些接口，分别见 [TELEGRAM](TELEGRAM.md) 与 [EMAIL](EMAIL.md)。
 
 ## 后台运行接口
 

@@ -5,14 +5,14 @@
 - 主服务：直接接入 CrossTalk 公共 MSN 服务。
 - 备用：自建 MSN 服务，独立部署，与主服务共用客户端。是否启动、配置、切换由管理员明确决定；不是主服务的依赖。
 - 删除 Escargot 开发计划以及当前运行代码中的该服务路由。
-- 后续：Telegram 双向消息、Email/Console 独立授权、Windows GUI、Linux Docker/Web 管理。
+- Telegram 双向桥接与 Email 独立授权已有离线适配器；后续进行真实 Email/Console 联调、Windows GUI、Linux Docker/Web 管理。
 
 本阶段没有启动任何服务器，没有公共服务真实账户联调。允许自建服务配置并不等于备用服务器已完成建设。
 
 ## 结构
 
 ```text
-Windows GUI / Linux Web / Telegram / Email (planned)
+Windows GUI / Linux Web (planned) / Telegram / Email (offline adapters)
                     |
                ClientRuntime
                     |
@@ -52,7 +52,7 @@ manager = ConnectionManager(primary, backup)
 assert manager.active is None
 ```
 
-备用配置可省略。后续适配层使用 [ClientRuntime](RUNTIME.md)，由它创建单一所有者线程并序列化命令；直接使用 ConnectionManager 仍须由可信的单一所有者线程调用。Web/GUI 必须先完成用户身份认证及管理员角色校验。连接引用是路由隔离标识，不是用户授权凭证。此代码尚未实现 Web 会话、Email 用户级授权或长期凭据存储。
+备用配置可省略。后续适配层使用 [ClientRuntime](RUNTIME.md)，由它创建单一所有者线程并序列化命令；直接使用 ConnectionManager 仍须由可信的单一所有者线程调用。Web/GUI 必须先完成用户身份认证及管理员角色校验。连接引用是路由隔离标识，不是用户授权凭证。此代码尚未实现 Web 会话或长期凭据存储。独立 Email 用户级授权见 [Email 适配器](EMAIL.md)。
 
 ## 连接、发送和退出契约
 

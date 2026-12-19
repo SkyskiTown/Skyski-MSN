@@ -399,6 +399,27 @@ class RuntimeWireTest(unittest.TestCase):
         feed(1865, b"ACK 4\r\n")
         wait_for(lambda: r.job_status(actor, job.id).result(5).status == "sent")
         self.assertEqual(r.dispatch_job(ref, actor, job.id).result(5).status, "sent")
+
+        # Exercise the actual Email HTTP adapter through the same protocol
+        # socket, not a mocked client or an artificial ACK status.
+        from client_config import ClientConfig
+        from email_adapter import EmailDispatcher
+        from test_email_adapter import HTTPFixture,ADMIN,ACTOR,CONTACT
+        http = HTTPFixture(r,ClientConfig(p,b))
+        self.addCleanup(http.close)
+        self.assertEqual(http.post("/v1/admin/grant",http.grant_payload(),ADMIN)[0],200)
+        status, queued = http.post("/v1/im/send",dict(CONTACT,actor=ACTOR,body="Email via MSNP"))
+        self.assertEqual(status,202)
+        dispatcher = EmailDispatcher(r)
+        self.assertEqual(dispatcher.cycle(),1)
+        body3 = b"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nEmail via MSNP"
+        expect(1865, f"MSG 5 A {len(body3)}\r\n".encode()+body3)
+        feed(1865, b"ACK 5\r\n")
+        wait_for(lambda: r.job_status(ACTOR,queued["job"]).result(5).status == "sent")
+        status, history = http.post("/v1/im/history",dict(CONTACT,actor=ACTOR,limit=50))
+        self.assertEqual(status,200)
+        self.assertEqual(history["outgoing"][0]["status"],"sent")
+        self.assertEqual(dispatcher.cycle(),0)
         r.shutdown()
         self.assertEqual(r.snapshot().state, "stopped")
         self.assertTrue(all(client.fileno() == -1 for client, server in pairs.values()))

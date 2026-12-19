@@ -93,6 +93,19 @@ _SCHEMA = (
 )
 
 
+class RevisionConflict(ProtocolError):
+    """A stale grant or conflicting idempotency key; never retry blindly."""
+
+
+_EMAIL_SCHEMA = (
+    "CREATE TABLE grant_revision (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)",
+    "INSERT INTO grant_revision VALUES(1,0)",
+    "CREATE TABLE actor_versions (actor TEXT PRIMARY KEY, version INTEGER NOT NULL)",
+    "CREATE TABLE email_routes (provider TEXT NOT NULL, account TEXT NOT NULL, peer TEXT NOT NULL, PRIMARY KEY(provider,account,peer))",
+    "CREATE INDEX jobs_actor_route ON jobs(actor,provider,account,peer,created_at,id)",
+)
+
+
 class DurableOutbox:
     """Owned by one thread/process. Close explicitly; no external DB writers."""
 
@@ -122,7 +135,11 @@ class DurableOutbox:
                     for statement in _SCHEMA:
                         db.execute(statement)
                     db.execute("PRAGMA user_version=1")
-                elif version != 1:
+                if version in (0, 1):
+                    for statement in _EMAIL_SCHEMA:
+                        db.execute(statement)
+                    db.execute("PRAGMA user_version=2")
+                elif version != 2:
                     raise ValueError("Unsupported outbox schema")
                 self._recover(db)
         except BaseException:
@@ -183,13 +200,130 @@ class DurableOutbox:
                              WHERE actor=? AND provider=? AND account=? AND peer=?""",
                           (actor, *destination)).fetchone()
 
+    @staticmethod
+    def _revision(db):
+        return db.execute("SELECT revision FROM grant_revision WHERE id=1").fetchone()[0]
+
+    @staticmethod
+    def _version(db, actor):
+        row = db.execute("SELECT version FROM actor_versions WHERE actor=?", (actor,)).fetchone()
+        return row[0] if row else 0
+
+    @staticmethod
+    def _bump(db, actor):
+        db.execute("UPDATE grant_revision SET revision=revision+1 WHERE id=1")
+        db.execute("""INSERT INTO actor_versions VALUES(?,1)
+                      ON CONFLICT(actor) DO UPDATE SET version=version+1""", (actor,))
+
+    @staticmethod
+    def _grant_write(db, actor, destination):
+        db.execute("""INSERT INTO grants VALUES(?,?,?,?,1,1)
+                      ON CONFLICT(actor,provider,account,peer) DO UPDATE
+                      SET epoch=epoch+CASE WHEN enabled=0 THEN 1 ELSE 0 END,enabled=1""",
+                   (actor, *destination))
+
+    @staticmethod
+    def _revoke_write(db, actor, destination):
+        db.execute("""UPDATE grants SET epoch=epoch+1,enabled=0
+                      WHERE actor=? AND provider=? AND account=? AND peer=? AND enabled=1""",
+                   (actor, *destination))
+        return db.execute("""UPDATE jobs SET status='cancelled',body=NULL,updated_at=?
+                     WHERE actor=? AND provider=? AND account=? AND peer=? AND status='pending'""",
+                   (int(time.time()), actor, *destination)).rowcount
+
     def grant(self, actor, provider, account, peer):
         actor, destination = actor_id(actor), route(provider, account, peer)
         with self._tx() as db:
-            db.execute("""INSERT INTO grants VALUES(?,?,?,?,1,1)
-                          ON CONFLICT(actor,provider,account,peer) DO UPDATE
-                          SET epoch=epoch+CASE WHEN enabled=0 THEN 1 ELSE 0 END,enabled=1""",
-                       (actor, *destination))
+            self._grant_write(db, actor, destination)
+            self._bump(db, actor)
+
+    def configure_email_routes(self, destinations):
+        """Persist the owner's config catalog, invalidate stale pages and revoke
+        removed routes. Never re-enable a grant when a route is re-added."""
+        destinations = {route(*d) for d in destinations}
+        with self._tx() as db:
+            previous = {tuple(row) for row in db.execute("SELECT * FROM email_routes")}
+            if previous != destinations:
+                db.execute("DELETE FROM email_routes")
+                db.executemany("INSERT INTO email_routes VALUES(?,?,?)", sorted(destinations))
+                db.execute("UPDATE grant_revision SET revision=revision+1 WHERE id=1")
+            rows = db.execute("""SELECT actor,provider,account,peer FROM grants
+                                 WHERE actor LIKE 'email:%' AND enabled=1""").fetchall()
+            for row in rows:
+                actor, *destination = row
+                if tuple(destination) not in destinations:
+                    self._revoke_write(db, actor, destination)
+                    self._bump(db, actor)
+
+    def email_snapshot(self):
+        with self._tx() as db:
+            return self._revision(db), tuple(tuple(row) for row in db.execute(
+                "SELECT * FROM email_routes ORDER BY provider,account,peer"))
+
+    def grant_version(self, actor):
+        with self._tx() as db:
+            return self._version(db, actor_id(actor))
+
+    def email_grant(self, actor, provider, account, peer, allowed, version, revision):
+        actor, destination = actor_id(actor), route(provider, account, peer)
+        if (not actor.startswith("email:") or type(allowed) is not bool or
+                any(type(n) is not int or not 0 <= n <= 2**53-1 for n in (version, revision))):
+            raise ValueError("Invalid Email grant")
+        with self._tx() as db:
+            if version != self._version(db, actor) or revision != self._revision(db):
+                raise RevisionConflict("Authorization state changed")
+            if db.execute("SELECT 1 FROM email_routes WHERE provider=? AND account=? AND peer=?",
+                          destination).fetchone() is None:
+                raise PermissionError("Contact is not registered")
+            if allowed:
+                self._grant_write(db, actor, destination)
+            else:
+                self._revoke_write(db, actor, destination)
+            self._bump(db, actor)
+
+    def revoke_all(self, actor):
+        actor = actor_id(actor)
+        with self._tx() as db:
+            revoked = db.execute("UPDATE grants SET enabled=0,epoch=epoch+1 WHERE actor=? AND enabled=1",
+                                 (actor,)).rowcount
+            cancelled = db.execute("""UPDATE jobs SET status='cancelled',body=NULL,updated_at=?
+                                      WHERE actor=? AND status='pending'""",
+                                   (int(time.time()), actor)).rowcount
+            # Even when there were no grants, invalidate outstanding authorization pages.
+            self._bump(db, actor)
+            return {"revoked":revoked,"cancelled":cancelled}
+
+    def email_contacts(self, actor):
+        with self._tx() as db:
+            return tuple(tuple(row) for row in db.execute("""SELECT g.provider,g.account,g.peer
+                FROM grants g JOIN email_routes r USING(provider,account,peer)
+                WHERE g.actor=? AND g.enabled=1 ORDER BY g.provider,g.peer""", (actor_id(actor),)))
+
+    def email_history(self, actor, provider, account, peer, limit):
+        actor, destination = actor_id(actor), route(provider, account, peer)
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Invalid history limit")
+        with self._tx() as db:
+            grant = self._grant(db, actor, destination)
+            if (grant is None or not grant["enabled"] or
+                not db.execute("SELECT 1 FROM email_routes WHERE provider=? AND account=? AND peer=?",
+                               destination).fetchone()):
+                raise PermissionError("No independent MSN grant")
+            return tuple(self._view(row) for row in db.execute("""SELECT * FROM jobs
+                WHERE actor=? AND provider=? AND account=? AND peer=?
+                ORDER BY created_at DESC,id DESC LIMIT ?""", (actor, *destination, limit)))
+
+    def pending_email(self, ref):
+        if not isinstance(ref, ConnectionRef):
+            raise ValueError("Invalid connection")
+        with self._tx() as db:
+            # Select one oldest job per peer, avoiding head-of-line blocking
+            # behind an unavailable contact or another service's jobs.
+            return tuple(self._view(row) for row in db.execute("""SELECT * FROM (
+              SELECT j.*,row_number() OVER(PARTITION BY j.peer ORDER BY j.created_at,j.id) AS n
+              FROM jobs j JOIN email_routes r USING(provider,account,peer)
+              WHERE j.actor LIKE 'email:%' AND j.status='pending' AND j.provider=? AND j.account=?
+            ) WHERE n=1 ORDER BY created_at,id""", (ref.provider,ref.account)))
 
     def granted(self, actor, provider, account, peer):
         actor, destination = actor_id(actor), route(provider, account, peer)
@@ -208,14 +342,11 @@ class DurableOutbox:
     def revoke(self, actor, provider, account, peer):
         actor, destination = actor_id(actor), route(provider, account, peer)
         with self._tx() as db:
-            db.execute("""UPDATE grants SET epoch=epoch+1,enabled=0
-                          WHERE actor=? AND provider=? AND account=? AND peer=? AND enabled=1""",
-                       (actor, *destination))
-            return db.execute("""UPDATE jobs SET status='cancelled',body=NULL,updated_at=?
-                         WHERE actor=? AND provider=? AND account=? AND peer=? AND status='pending'""",
-                       (int(time.time()), actor, *destination)).rowcount
+            cancelled = self._revoke_write(db, actor, destination)
+            self._bump(db, actor)
+            return cancelled
 
-    def enqueue(self, actor, provider, account, peer, request_id, text):
+    def enqueue(self, actor, provider, account, peer, request_id, text, *, email_only=False):
         actor, destination = actor_id(actor), route(provider, account, peer)
         request_id = request_key(request_id)
         if not isinstance(text, str) or len(text) > 1200:
@@ -223,12 +354,18 @@ class DurableOutbox:
         payload = text_payload(text)
         digest = hashlib.sha256(payload).hexdigest()
         with self._tx() as db:
+            if email_only:
+                grant = self._grant(db, actor, destination)
+                if (not actor.startswith("email:") or grant is None or not grant["enabled"] or
+                    not db.execute("SELECT 1 FROM email_routes WHERE provider=? AND account=? AND peer=?",
+                                   destination).fetchone()):
+                    raise PermissionError("No independent MSN grant")
             existing = db.execute("SELECT * FROM jobs WHERE actor=? AND request_id=?",
                                   (actor, request_id)).fetchone()
             if existing is not None:
                 if (*destination, digest) != tuple(existing[k] for k in
                                                     ("provider","account","peer","body_digest")):
-                    raise ProtocolError("Request identifier already used for different content or route")
+                    raise RevisionConflict("Request identifier already used for different content or route")
                 # Repeated webhook/request is a read, never another send.
                 return self._view(existing)
             grant = self._grant(db, actor, destination)
@@ -243,6 +380,9 @@ class DurableOutbox:
                          body_digest,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?)""",
                        (ident, actor, *destination, request_id, grant["epoch"], text, digest, now, now))
             return self._view(self._owned(db, actor, ident))
+
+    def email_enqueue(self, actor, provider, account, peer, request_id, text):
+        return self.enqueue(actor, provider, account, peer, request_id, text, email_only=True)
 
     def status(self, actor, job_id):
         with self._tx() as db:
