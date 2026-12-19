@@ -16,7 +16,7 @@ def number(value, maximum=10000):
     return int(value)
 
 def address(value):
-    if not re.fullmatch(r"[A-Za-z0-9.!#$&'*+/=?^_`{|}~-]{1,128}@[A-Za-z0-9.-]{1,125}",value):
+    if not isinstance(value,str) or not re.fullmatch(r"[A-Za-z0-9.!#$&'*+/=?^_`{|}~-]{1,128}@[A-Za-z0-9.-]{1,125}",value):
         raise ProtocolError("Invalid contact")
     return value.lower()
 

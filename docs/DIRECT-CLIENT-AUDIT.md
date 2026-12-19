@@ -1,5 +1,7 @@
 # 直接客户端审查与验收边界
 
+**后续方向更新：** CrossTalk 为首选，自建 MSN 为独立备用；共用客户端与连接管理的最新契约见 [共用客户端架构](CLIENT-ARCHITECTURE.md)。本页保留第一轮协议审查记录，Escargot 不再纳入后续开发。
+
 ## 来源与范围
 
 本轮从用户原有的 [Skyski-MSN-Bridge 固定提交](https://github.com/SkyskiTown/Skyski-MSN-Bridge/tree/c1b12948c8ddfbff79ac4eb0cf0785b21227d98b) 提取协议模块，非复制 AZUL 服务端。AZUL 第三方镜像由 upstream.json 固定版本，仅用于参考协议格式；官方当前源码与公共实例尚未得到验证。旧自建服务端代码留在 b424c7e 的历史中，不再作为当前运行路径。
@@ -32,7 +34,7 @@
 
 ## 真实服务验收门槛
 
-确认官方连接与允许使用第三方客户端的规则；经批准在专用测试账户正常登录、两个方向发送与接收、退出及单次再次登录。再验证实际联系人状态、账号被拒绝不会触发循环、消息失败不会重复发送。其后逐个审查旧 Bridge、Telegram、Escargot、Email/Console、Windows GUI、Docker/Web 管理。当前未通过这些线上/集成验收，不发布生产版本。
+确认官方连接与允许使用第三方客户端的规则；经批准在专用测试账户正常登录、两个方向发送与接收、退出及单次再次登录。再验证实际联系人状态、账号被拒绝不会触发循环、消息失败不会重复发送。其后逐个审查备用服务、旧 Bridge、Telegram、Email/Console、Windows GUI、Docker/Web 管理。当前未通过这些线上/集成验收，不发布生产版本。
 
 ## 跨平台首次 CI 修复
 

@@ -121,6 +121,18 @@ class DirectTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.client.send_text(PEER, "do not send")
 
+    def test_revocation_and_regrant_do_not_resurrect_pending_invite(self):
+        self.ready()
+        self.client.open_chat(PEER)
+        self.expect(1864, b"XFR 7 SB\r\n")
+        self.client.set_allowed_peers([])
+        self.client.set_allowed_peers([PEER])
+        self.feed(1864, f"XFR 7 SB {IP}:1865 CKI fixture-sb-ticket\r\n".encode())
+        self.assertEqual(self.client.poll(), [("cancelled",)])
+        self.assertEqual(self.connected, [1863, 1864])
+        self.client.open_chat(PEER)
+        self.expect(1864, b"XFR 8 SB\r\n")
+
     def test_unauthorized_invitation_never_connects(self):
         self.ready()
         self.client.set_allowed_peers([])

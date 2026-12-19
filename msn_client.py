@@ -1,0 +1,291 @@
+"""Shared, single-owner MSN client. No listener, server or retry loop.
+
+Reference-based compatibility only. Actual service deployments have not been
+tested. Use only with permission and informed consent to legacy plaintext TCP.
+The caller owns polling and must not share an instance between threads.
+"""
+from dataclasses import dataclass
+import select
+import socket
+import time
+
+from msnp_connect import authenticate
+from msnp_dispatch import Dispatch
+from msnp_login import ServerProfile
+from msnp_roster import Roster, address
+from msnp_session import Switchboard
+from msnp_transport import WireConnection
+from msnp_wire import ProtocolError
+from passport_twn import PassportTicketProvider
+from service_profile import ServiceProfile
+
+def _resolve(host):
+    records = socket.getaddrinfo(host, 1863, socket.AF_INET, socket.SOCK_STREAM)
+    return {r[4][0] for r in records}
+
+
+@dataclass
+class _Chat:
+    connection: WireConnection
+    session: Switchboard
+    deadline: float | None
+
+
+class MsnClient:
+    """Direct MSNP8/9 notification and private text sessions.
+
+    Events: ('online',), ('presence', peer, state), ('ready', peer),
+    ('message', peer, nickname, text), ('sent'|'unknown', peer, id),
+    ('closed'|'unavailable', peer). A server ACK is not a read receipt.
+    Call poll regularly (at least once per second); call close for all exits.
+    """
+
+    def __init__(self, profile, account, *, allow_legacy_tcp=False,
+                 allowed_peers=(), version="MSNP9",
+                 timeout=5, _resolve_host=None, _connect=None, _https_request=None):
+        if allow_legacy_tcp is not True:
+            raise PermissionError("Legacy TCP must be explicitly enabled")
+        if not isinstance(profile, ServiceProfile):
+            raise ValueError("A validated explicit service profile is required")
+        if version not in ("MSNP8", "MSNP9") or not 0 < timeout <= 10:
+            raise ValueError("Invalid protocol version or timeout")
+        self.profile = profile
+        self.account = address(account)
+        self.version = version
+        self.timeout = timeout
+        self._allowed = {address(p) for p in allowed_peers} - {self.account}
+        self._resolve_host = _resolve_host or _resolve
+        self._connector = _connect or WireConnection.connect
+        self._ticket = PassportTicketProvider(
+            profile.auth_endpoint, approved_host=profile.auth_host,
+            request=_https_request, timeout=timeout)
+        self.ns = None
+        self.roster = Roster()
+        self.dispatch = None
+        self.sessions = {}
+        self._request_deadline = None
+        self._sync_deadline = None
+        self._ping_deadline = None
+        self._next_ping = None
+        self._used = False
+        self.last_close_events = []
+
+    def login(self, password):
+        """One login attempt; no automatic reconnect or authentication retry."""
+        if self._used:
+            raise ProtocolError("Use a fresh client instance for a new login")
+        self._used = True
+        if not isinstance(password, str) or not password or len(password) > 1024:
+            raise ValueError("Invalid password")
+        # Pin DNS results for this lifecycle. Never trust a redirect's DNS/IP
+        # simply because the server advertised it. Private addresses require
+        # a separately configured self-hosted service and explicit opt-in.
+        service = self.profile
+        resolved = tuple(sorted({service.approved_ip(ip) for ip in self._resolve_host(service.dispatch_host)}))
+        if not resolved:
+            raise ProtocolError("No approved dispatch address")
+        hosts = frozenset(resolved) | service.approved_redirect_ips | {service.dispatch_host}
+        dp = ServerProfile(service.provider, frozenset(resolved), frozenset({service.dispatch_port}))
+        ns = ServerProfile(service.provider, hosts, frozenset({service.notification_port}))
+        sb = ServerProfile(service.provider, hosts, frozenset({service.switchboard_port}))
+
+        def connect(profile, destination, **kwargs):
+            host, port = profile.destination(destination)
+            if host == service.dispatch_host:
+                # Do not re-resolve the hostname after checking its addresses.
+                host = resolved[0]
+            return self._connector(profile, f"{host}:{port}", **kwargs)
+
+        self._connect = connect
+        try:
+            self.ns = authenticate(dp, f"{resolved[0]}:{service.dispatch_port}", self.account, password,
+                                   self._ticket, allow_legacy_tcp=True,
+                                   redirect_profile=ns, timeout=self.timeout,
+                                   version=self.version, connect=connect)
+            self.dispatch = Dispatch(service.provider, self.roster, sb, self._allowed.__contains__)
+            self.ns.send(self.roster.start())
+            self._sync_deadline = time.monotonic() + 60
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def connected(self):
+        return self.ns is not None
+
+    @property
+    def online(self):
+        return self.ns is not None and self.roster.state == "online"
+
+    def set_allowed_peers(self, peers):
+        """Explicit local authorization, independent of server contact flags."""
+        allowed = {address(p) for p in peers} - {self.account}
+        if self.dispatch is not None:
+            self.dispatch.invalidate_revoked(allowed)
+        self._allowed.clear()
+        self._allowed.update(allowed)
+        events = []
+        for peer in tuple(self.sessions):
+            if peer not in allowed:
+                events.extend(self._drop(peer))
+        return events
+
+    def open_chat(self, peer):
+        peer = address(peer)
+        if not self.online or peer in self.sessions or len(self.sessions) >= 16:
+            raise ProtocolError("Chat unavailable")
+        contact = self.roster.contacts.get(peer)
+        if contact is None or contact.presence == "FLN":
+            raise PermissionError("Peer is not online")
+        packet = self.dispatch.request(peer)
+        try:
+            self.ns.send(packet)
+            self._request_deadline = time.monotonic() + 30
+        except BaseException:
+            self.last_close_events = self.close()
+            raise
+
+    def send_text(self, peer, text):
+        """Enqueue one text message; poll for ACK. Never automatically resend."""
+        peer = address(peer)
+        if not self.online or not self.dispatch.eligible(peer) or peer not in self.sessions:
+            raise PermissionError("Peer not authorized or session unavailable")
+        chat = self.sessions[peer]
+        ident, packet = chat.session.send(text)
+        try:
+            chat.connection.send(packet)
+            chat.deadline = time.monotonic() + 30
+        except ProtocolError:
+            # Delivery could have occurred before the transport failure.
+            self._drop(peer)
+            return ident, [("unknown", peer, ident), ("closed", peer)]
+        except BaseException:
+            # A local interruption can happen after partial transmission.
+            # Shut down and preserve indeterminate outcomes; do not retry.
+            self.last_close_events = self.close()
+            raise
+        return ident, []
+
+    def _drop(self, peer):
+        chat = self.sessions.pop(peer, None)
+        if chat is None:
+            return []
+        chat.connection.close()
+        return [(event[0], peer, *event[1:]) for event in chat.session.disconnected()]
+
+    def _notification(self, frame):
+        events = []
+        for event in self.dispatch.handle(frame):
+            kind = event[0]
+            if kind == "send":
+                self.ns.send(event[1])
+            elif kind == "synced":
+                self.ns.send(self.roster.set_online())
+            elif kind == "online":
+                self._sync_deadline = None
+                self._next_ping = time.monotonic() + 30
+                events.append(event)
+            elif kind == "pong":
+                self._ping_deadline = None
+                self._next_ping = time.monotonic() + max(5, min(event[1], 60))
+            elif kind == "resync_required":
+                raise ProtocolError("Roster invalidated; explicit reconnect required")
+            elif kind in ("incoming", "outgoing"):
+                invitation = event[1]
+                if kind == "outgoing":
+                    self._request_deadline = None
+                peer = invitation.peer
+                if peer in self.sessions or len(self.sessions) >= 16:
+                    if kind == "outgoing":
+                        events.append(("unavailable", peer))
+                    continue
+                conn = None
+                try:
+                    conn = self._connect(self.dispatch.switchboards, invitation.destination,
+                                         allow_legacy_tcp=True, timeout=self.timeout)
+                    session = Switchboard(self.account, peer)
+                    conn.send(session.start(invitation.ticket, invitation.session_id))
+                    self.sessions[peer] = _Chat(conn, session, time.monotonic() + 30)
+                except (OSError, ProtocolError):
+                    if conn is not None:
+                        conn.close()
+                    events.append(("unavailable", peer))
+            elif kind in ("cancelled", "rejected"):
+                self._request_deadline = None
+                events.append(event)
+            elif kind == "presence":
+                events.append(event)
+                if event[2] == "FLN":
+                    events.extend(self._drop(event[1]))
+        return events
+
+    def _session(self, peer, frame):
+        if not self.dispatch.eligible(peer):
+            return self._drop(peer)
+        chat = self.sessions[peer]
+        events = []
+        for event in chat.session.handle(frame):
+            kind = event[0]
+            if kind in ("ready", "sent", "unknown"):
+                chat.deadline = None
+            events.append(event if kind == "message" else (kind, peer, *event[1:]))
+            if kind == "closed":
+                self.sessions.pop(peer)
+                chat.connection.close()
+        if chat.session.state == "authenticated":
+            chat.connection.send(chat.session.invite())
+        return events
+
+    def poll(self, timeout=0.5):
+        """Process readable sockets, enforce deadlines and return events."""
+        if self.ns is None or not 0 <= timeout <= 1:
+            raise ValueError("Connected client and timeout in [0,1] required")
+        events = []
+        try:
+            mapping = {self.ns.sock: (None, self.ns)}
+            mapping.update({c.connection.sock: (p, c.connection) for p, c in self.sessions.items()})
+            ready = [s for s, (_, c) in mapping.items() if c.frames]
+            readable, _, _ = select.select(list(mapping), [], [], 0 if ready else timeout)
+            ready.extend(s for s in readable if s not in ready)
+            for sock in ready:
+                peer, conn = mapping[sock]
+                if peer is None:
+                    events.extend(self._notification(conn.receive()))
+                elif peer in self.sessions and self.sessions[peer].connection is conn:
+                    try:
+                        events.extend(self._session(peer, conn.receive()))
+                    except (OSError, ProtocolError):
+                        events.extend(self._drop(peer))
+            now = time.monotonic()
+            for deadline in (self._sync_deadline, self._ping_deadline, self._request_deadline):
+                if deadline is not None and now >= deadline:
+                    raise ProtocolError("Notification operation timed out")
+            for peer, chat in tuple(self.sessions.items()):
+                if not self.dispatch.eligible(peer) or (chat.deadline is not None and now >= chat.deadline):
+                    events.extend(self._drop(peer))
+            if self.online and self._ping_deadline is None and now >= self._next_ping:
+                self.ns.send(self.roster.ping())
+                self._ping_deadline = now + 15
+            return events
+        except BaseException:
+            # If the notification channel fails, never keep using old grants.
+            self.last_close_events = events + self.close()
+            raise
+
+    def close(self):
+        events = []
+        for peer in tuple(self.sessions):
+            events.extend(self._drop(peer))
+        if self.ns is not None:
+            self.ns.close()
+            self.ns = None
+        self.roster.invalidate()
+        if self.dispatch is not None:
+            self.dispatch.pending = None
+        return events
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()

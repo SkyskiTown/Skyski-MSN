@@ -55,7 +55,8 @@ class PassportTicketProvider:
             raise ValueError("Invalid configured authentication host")
         try:
             url=urlsplit(endpoint)
-            valid=(url.scheme=="https" and url.netloc==approved_host and url.hostname==approved_host
+            valid=(endpoint=="https://"+approved_host+url.path and url.scheme=="https"
+                   and url.netloc==approved_host and url.hostname==approved_host
                    and not url.query and not url.fragment and re.fullmatch(r"/[A-Za-z0-9._/-]+",url.path)
                    and not any(p in (".","..") for p in url.path.split("/")))
         except ValueError:

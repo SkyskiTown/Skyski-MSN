@@ -10,8 +10,8 @@ class DispatchTests(unittest.TestCase):
         self.roster=Roster("test","test")
         self.roster.state="online"
         self.roster.contacts[self.peer]=Contact(self.peer,"Peer",3,(),"NLN")
-        self.profile=ServerProfile("escargot",frozenset({"sb.example.invalid"}))
-        self.d=Dispatch("escargot",self.roster,self.profile,lambda p:p==self.peer)
+        self.profile=ServerProfile("selfhost",frozenset({"sb.example.invalid"}))
+        self.d=Dispatch("selfhost",self.roster,self.profile,lambda p:p==self.peer)
     def f(self,c,*a):
         return self.d.handle(Frame(c,a))
     def test_outgoing(self):

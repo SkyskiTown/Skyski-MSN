@@ -14,7 +14,7 @@ class Invitation:
 
 class Dispatch:
     def __init__(self, platform, roster, switchboards, allowed):
-        if platform not in ("escargot","crosstalk") or not isinstance(switchboards,ServerProfile):
+        if platform not in ("selfhost","crosstalk") or not isinstance(switchboards,ServerProfile):
             raise ValueError("Invalid MSN provider")
         if switchboards.name!=platform:
             raise ValueError("Switchboard profile must match provider")
@@ -23,6 +23,12 @@ class Dispatch:
         self.switchboards=switchboards
         self.allowed=allowed
         self.pending=None
+        self.pending_revoked=False
+
+    def invalidate_revoked(self, allowed):
+        """Do not resurrect an in-flight invitation after revoke/regrant."""
+        if self.pending is not None and self.pending[1] not in allowed:
+            self.pending_revoked=True
 
     def eligible(self,peer):
         c=self.roster.contacts.get(peer)
@@ -34,6 +40,7 @@ class Dispatch:
             raise PermissionError("Contact not available or request pending")
         ident=self.roster.next_id()
         self.pending=(ident,peer)
+        self.pending_revoked=False
         return encode("XFR",ident,"SB")
 
     @staticmethod
@@ -57,11 +64,14 @@ class Dispatch:
                 raise ProtocolError("Unexpected switchboard redirect")
             _,peer=self.pending
             self.pending=None
-            if not self.eligible(peer):
+            revoked=self.pending_revoked
+            self.pending_revoked=False
+            if revoked or not self.eligible(peer):
                 return [("cancelled",)]
             self.switchboards.destination(a[2])
             return [("outgoing",Invitation(peer,a[2],self.ticket(a[4])))]
         if frame.command.isdigit() and self.pending is not None and a and a[0]==self.pending[0]:
             self.pending=None
+            self.pending_revoked=False
             return [("rejected",)]
         return self.roster.handle(frame)
