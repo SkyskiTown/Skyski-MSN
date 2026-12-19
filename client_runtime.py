@@ -19,6 +19,7 @@ from connection_manager import AccountConfig, ConnectionManager, ConnectionRef, 
 from msnp_roster import address, CONTACT_ACTIONS
 from msnp_wire import ProtocolError, text_payload
 from passport_twn import TicketError
+from msnp_login import LoginRejected
 from outbox import DurableOutbox, RevisionConflict, OutboxCapacity, actor_id, job_key, request_key, route
 from outbound_policy import DEFAULT_POLICY, OutboundPolicy, PolicyRejected, SendBudget
 from identity_book import Identity, IdentityBook, BindingDenied, binding_token, usable_name, UNNAMED
@@ -77,8 +78,8 @@ class _Command:
 def _error_code(exc):
     if isinstance(exc, PolicyRejected):
         return exc.code
-    if isinstance(exc, TicketError):
-        return "authentication_failed"
+    if isinstance(exc, (TicketError,LoginRejected)):
+        return exc.reason
     if isinstance(exc, PermissionError):
         return "not_allowed"
     if isinstance(exc, OutboxCapacity):

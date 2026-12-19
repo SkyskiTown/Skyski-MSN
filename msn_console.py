@@ -7,6 +7,7 @@ import unicodedata
 import warnings
 
 from client_config import load_config
+from crosstalk_preflight import check_crosstalk,NEXUS_URL
 from client_runtime import ClientRuntime, EventGap, RuntimeOperationError
 from msnp_wire import ProtocolError
 
@@ -146,9 +147,23 @@ def run_console(config, *, input_fn=input, password_fn=hidden_password, output=p
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True, help="Password-free local JSON configuration")
-    parser.add_argument("--check-config", action="store_true", help="Validate only; never connect")
+    parser.add_argument("--config", help="Password-free local JSON configuration")
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-config", action="store_true", help="Validate only; never connect")
+    mode.add_argument("--preflight-crosstalk", action="store_true",
+                      help="One credential-free HTTPS Nexus and MSNP9 VER check; no login")
     args = parser.parse_args(argv)
+    if args.preflight_crosstalk:
+        if args.config is not None:
+            parser.error("Preflight does not read a configuration file")
+        result=check_crosstalk()
+        print("CrossTalk credential-free preflight (no account login)")
+        print("Nexus "+NEXUS_URL+": "+result.nexus)
+        print("Dispatch MSNP9 VER: "+result.dispatch)
+        print("Authentication and service permission: not tested")
+        return 0 if result.ok else 1
+    if args.config is None:
+        parser.error("--config is required unless running credential-free preflight")
     try:
         config = load_config(args.config)
     except (OSError, ValueError, TypeError, PermissionError):

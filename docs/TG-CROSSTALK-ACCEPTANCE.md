@@ -4,11 +4,28 @@
 
 ## 真实服务前置条件（2026-12-19 核对）
 
-- [CrossTalk 官方补丁指南](https://www.crosstalk.im/guides/patching) 的 MSN 派发地址与现有配置一致；该指南没有证明本项目的候选 HTTPS TWN 登录地址可用。现有候选来源仍为固定源码镜像；不自动更换认证地址，不跳过 TLS 证书检查。
+- [CrossTalk 官方补丁指南](https://www.crosstalk.im/guides/patching) 和 [简洁版官方指南](https://diet.crosstalk.im/guides/patching) 均列出当前 .xyz 派发域名与 Passport Nexus 主机 pp.login.ugnet.xyz；仍没有证明候选 HTTPS TWN 登录地址当前可用。固定源码镜像的 front/msn/http/other.py 中 Nexus 响应声明 DALogin，settings.py 中是候选认证域名，不能等同于生产配置。新增下述显式无凭据检查，不自动更换认证地址，不跳过 TLS 证书检查。
 - [CrossTalk 0.6 公告](https://crosstalk.im/blog/post/5) 说明新账户需要验证邮箱，并更新了 MSNP challenge 和反垃圾策略。客户端声明自身标识，不模拟官方客户端规避限制。
 - [2026-11-13 安全公告](https://crosstalk.im/blog/post/6) 说明 CrossTalk 用户数据库曾泄露。必须先在官方站点修改旧账户密码；其他站点复用该密码的也应修改。使用独立的低权限测试账号，避免任何私人数据。
 - [服务条款](https://crosstalk.im/tos) 要求合规内容、尊重隐私、防垃圾消息并标识 AI 生成内容。自动桥接只接受已授权一对一私聊，不能假定条款允许所有第三方接入；请在实网测试前确认该使用场景和具体 TWN HTTPS 端点得到官方许可。
 - Telegram Bot 从官方 @BotFather 创建。Bot Token、CrossTalk 密码与本机管理密钥必须保持独立，绝不放入 GitHub、公开日志、聊天记录或测试用例。Telegram 用户自己先向 Bot 发起私聊。不要把 Bot 加入群聊获取信息。
+
+## 第零步：不登录的网络兼容性诊断
+
+在实际运行 Skyski-MSN 的机器上（有服务访问权限时），从仓库根目录执行一次：
+
+```sh
+python msn_console.py --preflight-crosstalk
+```
+
+Windows PowerShell 可直接运行；Linux/Docker 如需在已构建镜像内执行，使用 `docker compose exec msn python /app/msn_console.py --preflight-crosstalk`（如果本地 Compose 服务名称不同，请替换为对应名称）。该命令不读取本地账户配置，不启动 Web、TG 或自建服务，不要求密码，不提交 CVR、USR 或认证票据，也不跟随重定向。
+
+- Nexus：仅向官方指南列出的 pp.login.ugnet.xyz 发起 HTTPS GET，路径由候选源码 佐证为 /rdr/pprdr.asp，检查 TLS 证书、单一 PassportURLs 头与唯一 DALogin。只有原候选 HTTPS 主机及路径完全一致（或相同的传统无协议前缀值）才显示 matched。不显示/访问不同的广告地址。
+- Dispatch：解析官方 MSN 派发域名，仅使用批准的公共 IPv4，一次 TCP 连接、单个 VER 命令并校验 MSNP9 协商结果。显示 msnp9_supported 后立即关闭，未发送账户、密码或登录票据。
+- 两项都通过时退出码 0；任何一项未通过退出码 1。TLS、网络、域名解析、限流、版本不匹配和认证端点不匹配均提供固定诊断。若 HTTPS Nexus 不支持现代 TLS 或无法到达，不改用 HTTP；向 CrossTalk 官方确认地址及第三方客户端许可。
+- 通过仅表明当前网络可访问这一 Nexus 响应且派发端报告 MSNP9 支持，不证明账户认证、联系人同步、消息收发、服务条款许可或真实 Bot 可用。不能把预检当作实际登录验收。
+
+本轮公开网页资料已核对，官方样例 INI 文件与 Nexus 的实时响应头无法由搜索工具读取；尚无真实网络预检结果，CI 仅验证离线模拟及 socketpair 传输。
 
 ## 本机准备（仅在确认上项后进行）
 

@@ -37,6 +37,25 @@ class PassportTests(unittest.TestCase):
         for header in ("", "Passport1.4 da-status=failed,from-PP='t=x'",OK+",from-PP='t=y'","Passport1.4 da-status=success,from-PP='bad token'"):
             with self.assertRaises(TicketError):
                 parse_ticket(header)
+    def test_auth_failure_categories_are_fixed_and_distinct(self):
+        import ssl
+        for status,headers,reason in ((401,[],"authentication_failed"),(503,[],"server_unavailable"),
+                                      (429,[],"server_rate_limited"),(302,[],"auth_redirect_blocked"),
+                                      (200,[],"auth_response_invalid"),(200,["invalid"],"auth_response_invalid")):
+            p=PassportTicketProvider(URL,approved_host=HOST,request=lambda *a:(status,headers))
+            with self.assertRaises(TicketError) as ctx:
+                p.get_ticket("bot@example.invalid","synthetic",CH)
+            self.assertEqual(ctx.exception.reason,reason)
+        for exc,reason in ((ssl.SSLCertVerificationError("secret"),"auth_tls_error"),
+                           (TimeoutError("secret"),"auth_network_error")):
+            def fail(*a):
+                raise exc
+            p=PassportTicketProvider(URL,approved_host=HOST,request=fail)
+            with self.assertRaises(TicketError) as ctx:
+                p.get_ticket("bot@example.invalid","synthetic",CH)
+            self.assertEqual(ctx.exception.reason,reason)
+            self.assertNotIn("secret",str(ctx.exception))
+
     def test_error_does_not_leak_password(self):
         def fail(*a):
             raise RuntimeError("secret-password")
@@ -64,9 +83,21 @@ class ConnectTests(unittest.TestCase):
         good=Connection(Frame("USR",("4","OK",account,"Bot")))
         self.assertIs(authenticate(profile,"ns.example.invalid:1863",account,"fake",p,allow_legacy_tcp=True,connect=lambda *a,**k:good),good)
         self.assertIn(b"USR 4 TWN S t=fake&p=example\r\n",good.sent)
-        bad=Connection(Frame("911",("4",)))
-        with self.assertRaises(ProtocolError):
+        from msnp_login import LoginRejected
+        for server_code,reason in (("911","authentication_failed"),("926","account_verification_required"),
+                                   ("511","account_suspended"),("917","account_domain_rejected"),
+                                   ("929","client_update_required"),("800","server_rate_limited"),
+                                   ("999","login_rejected")):
+            bad=Connection(Frame(server_code,("4","synthetic-sensitive-text")))
+            with self.assertRaises(LoginRejected) as ctx:
+                authenticate(profile,"ns.example.invalid:1863",account,"fake",p,allow_legacy_tcp=True,connect=lambda *a,**k:bad)
+            self.assertEqual(ctx.exception.reason,reason)
+            self.assertNotIn("synthetic-sensitive-text",str(ctx.exception))
+            self.assertTrue(bad.closed)
+        bad=Connection(Frame("911",("999",)))
+        with self.assertRaises(ProtocolError) as ctx:
             authenticate(profile,"ns.example.invalid:1863",account,"fake",p,allow_legacy_tcp=True,connect=lambda *a,**k:bad)
+        self.assertNotIsInstance(ctx.exception,LoginRejected)
         self.assertTrue(bad.closed)
 
 if __name__=="__main__":

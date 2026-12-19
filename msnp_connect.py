@@ -4,7 +4,7 @@ Experimental: successful return means notification login only, not presence,
 contact sync, or a running bridge. Caller owns returned connection.
 """
 import time
-from msnp_login import NotificationLogin
+from msnp_login import NotificationLogin, LoginRejected
 from msnp_transport import WireConnection
 from msnp_wire import ProtocolError
 
@@ -54,6 +54,8 @@ def authenticate(profile, address, account, password, ticket_provider, *,
                     break
                 elif event[0]=="authenticated":
                     return conn
+                elif event[0]=="rejected":
+                    raise LoginRejected(event[1])
                 else:
                     raise ProtocolError("Notification login rejected")
     except BaseException:

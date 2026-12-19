@@ -6,6 +6,24 @@ import re
 from dataclasses import dataclass
 from msnp_wire import encode, ProtocolError
 
+
+# Fixed client diagnostics for correlated login rejections. Codes are
+# corroborated by the pinned candidate, not a proof of production behavior.
+_LOGIN_REASONS={
+    207:"session_conflict",500:"server_unavailable",511:"account_suspended",
+    540:"challenge_rejected",712:"server_unavailable",800:"server_rate_limited",
+    911:"authentication_failed",917:"account_domain_rejected",
+    923:"account_not_authorized",926:"account_verification_required",
+    929:"client_update_required",
+}
+
+
+class LoginRejected(ProtocolError):
+    def __init__(self,server_code):
+        self.reason=_LOGIN_REASONS.get(server_code,"login_rejected")
+        super().__init__("Notification login rejected")
+
+
 @dataclass(frozen=True)
 class ServerProfile:
     name: str
@@ -56,7 +74,10 @@ class NotificationLogin:
     def handle(self, frame):
         a=frame.args
         cmd=frame.command
-        if cmd.isdigit():
+        if re.fullmatch(r"[0-9]{3}",cmd):
+            expected={"version":"1","client":"2","challenge":"3","verifying":"4"}.get(self.state)
+            if expected is None or not a or a[0]!=expected:
+                self.fail()
             self.state="closed"
             return ("rejected",int(cmd))
         if self.state=="version" and cmd=="VER" and len(a)>=2 and a[0]=="1" and self.version in a[1:]:

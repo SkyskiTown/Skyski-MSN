@@ -163,6 +163,13 @@ def check(chromium,screenshot=None):
                         expect(page.locator("#workspace")).to_be_visible()
                         page.get_by_role("button",name="断开",exact=True).click()
                         expect(page.locator("#state")).to_have_text("离线")
+                        page.locator("#password").fill("bad-test-password")
+                        page.locator("#consent").check()
+                        page.get_by_role("button",name="连接",exact=True).click()
+                        expect(page.locator("#state")).to_contain_text("认证未通过",timeout=10000)
+                        expect(page.locator("#password")).to_have_value("")
+                        expect(page.locator("#events")).not_to_contain_text("secret error")
+                        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"),"login diagnostic mobile overflow"
                         page.get_by_role("button",name="锁定界面").click()
                         expect(page.locator("#unlock")).to_be_visible()
                         expect(page.locator("#events")).to_be_empty()

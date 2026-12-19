@@ -14,6 +14,7 @@ DISPATCH_HOST = "ms.msgrsvcs.ctsrv.xyz"
 # Candidate mirror; verify the production endpoint before using real credentials.
 AUTH_ENDPOINT = "https://ctas.login.ugnet.xyz/login2.srf"
 AUTH_HOST = "ctas.login.ugnet.xyz"
+NEXUS_HOST = "pp.login.ugnet.xyz"
 
 PRIVATE = tuple(ipaddress.IPv4Network(x) for x in
                 ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
@@ -77,7 +78,7 @@ class ServiceProfile:
                     or ports != (1863, 1864, 1865) or self.allow_private_network):
                 raise ValueError("CrossTalk service endpoints cannot be overridden")
         else:
-            if host in (DISPATCH_HOST, AUTH_HOST) or auth_host in (DISPATCH_HOST, AUTH_HOST):
+            if host in (DISPATCH_HOST, AUTH_HOST,NEXUS_HOST) or auth_host in (DISPATCH_HOST, AUTH_HOST,NEXUS_HOST):
                 raise ValueError("Backup must have its own service endpoints")
             # A literal IPv4 address is checked even before DNS or any I/O.
             for candidate in (host, auth_host):

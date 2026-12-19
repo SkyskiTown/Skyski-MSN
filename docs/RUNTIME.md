@@ -38,6 +38,16 @@ python msn_console.py --config config.example.json --check-config
 - selfhost（可省略）：account、dispatch_host（你的备用服务器地址）、confirmed_auth_endpoint；可选三个独立端口、允许联系人、批准重定向 IP、allow_private_network。必须单独验证并部署自建服务，不能使用 CrossTalk 的同一认证地址。
 - 不写入真实密码或票据。
 
+## CrossTalk 无凭据预检
+
+```bash
+python msn_console.py --preflight-crosstalk
+```
+
+显式执行才进行一次 HTTPS Nexus 检查和一次 MSNP9 VER 协商，无需读取配置、账号、密码、票据或启动其他适配器。返回两个固定状态，均通过才退出 0；不跟随重定向，不自动修改认证地址。此步骤不代表真实登录成功。详见 [验收流程](TG-CROSSTALK-ACCEPTANCE.md)。
+
+实际登录错误诊断区分 HTTPS TLS、网络、重定向、异常响应与账号认证失败；对通知服务器与当前请求相符的数字拒绝回复映射到固定原因（账户需要验证、账户停用、服务限流、服务不可用、会话冲突等）。未知或错配协议回复不伪造具体原因。Web 显示相应诊断，不输出原始响应、密码或票据，不自动重试或切换备用。
+
 ## 真实服务联调准备（现在不要运行真实登录）
 
 只有在 CrossTalk 官方现行认证端点、第三方客户端使用规则、专用测试账号和网络风险得到确认后，才使用本地配置启动：

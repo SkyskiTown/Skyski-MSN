@@ -20,7 +20,7 @@
 <div class="columns">
 <section>
 <h2>连接</h2>
-<form id="connection"><label for="service">MSN 服务</label><select id="service"></select><p id="endpoint" class="hint"></p><p class="hint">CrossTalk 认证端点尚未完成真实服务核验；确认前不要输入真实密码。</p>
+<form id="connection"><label for="service">MSN 服务</label><select id="service"></select><p id="endpoint" class="hint"></p><p class="hint">CrossTalk 认证端点尚未完成真实服务核验；可先在本机运行 python msn_console.py --preflight-crosstalk（不需要密码）。确认端点及服务许可前不要输入真实密码。</p>
 <label for="password">MSN 密码</label><input id="password" type="password" autocomplete="off" required>
 <label class="check"><input type="checkbox" id="consent" required>已确认服务端和授权，并接受旧版 MSNP TCP 未加密的风险</label>
 <div class="line"><button id="connect">连接</button><button id="disconnect" type="button" class="secondary">断开</button></div></form>

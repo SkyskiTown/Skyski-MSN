@@ -8,23 +8,30 @@ import re
 import ssl
 from urllib.parse import quote, urlsplit
 
+_TICKET_REASONS=frozenset({"authentication_failed","auth_tls_error","auth_network_error",
+                            "auth_response_invalid","auth_redirect_blocked","auth_challenge_unsupported",
+                            "server_rate_limited","server_unavailable"})
+
+
 class TicketError(RuntimeError):
-    pass
+    def __init__(self,message="Authentication failed",*,reason="authentication_failed"):
+        self.reason=reason if reason in _TICKET_REASONS else "authentication_failed"
+        super().__init__(message)
 
 # Known legacy challenge fields. Unknown fields fail closed until reviewed.
 CHALLENGE_KEYS=frozenset({"lc","id","tw","fs","ru","ct","kpp","kv","ver","tpf","rver","wp"})
 
 def challenge_header(challenge):
     if not isinstance(challenge,str) or len(challenge)>2048:
-        raise TicketError("Invalid challenge")
+        raise TicketError("Invalid challenge",reason="auth_challenge_unsupported")
     seen=set()
     for part in challenge.split(","):
         key,sep,value=part.partition("=")
         if not sep or key not in CHALLENGE_KEYS or key in seen or not re.fullmatch(r"[A-Za-z0-9._~%:/?&+!*()-]{1,1024}",value):
-            raise TicketError("Unsupported challenge")
+            raise TicketError("Unsupported challenge",reason="auth_challenge_unsupported")
         seen.add(key)
     if not {"lc","id"}.issubset(seen):
-        raise TicketError("Incomplete challenge")
+        raise TicketError("Incomplete challenge",reason="auth_challenge_unsupported")
     return challenge
 
 def parse_ticket(header):
@@ -87,9 +94,23 @@ class PassportTicketProvider:
             raise TicketError("Invalid credential encoding") from None
         try:
             status,headers=self._request(self.host,self.path,auth,self.timeout)
+        except ssl.SSLError:
+            raise TicketError("HTTPS authentication TLS failure",reason="auth_tls_error") from None
+        except OSError:
+            raise TicketError("HTTPS authentication transport failure",reason="auth_network_error") from None
         except Exception:
             # Never expose request headers, password or exception strings.
-            raise TicketError("HTTPS authentication request failed") from None
-        if status!=200 or not isinstance(headers,list) or len(headers)!=1:
-            raise TicketError("Authentication rejected or redirect blocked")
-        return parse_ticket(headers[0])
+            raise TicketError("Invalid HTTPS authentication response",reason="auth_response_invalid") from None
+        if type(status) is not int or not 100<=status<=599:
+            raise TicketError("Invalid HTTPS authentication response",reason="auth_response_invalid")
+        if status!=200:
+            reason=("auth_redirect_blocked" if 300<=status<400 else
+                    "server_rate_limited" if status==429 else
+                    "server_unavailable" if status>=500 else "authentication_failed")
+            raise TicketError("HTTPS authentication rejected",reason=reason)
+        if not isinstance(headers,list) or len(headers)!=1:
+            raise TicketError("Invalid HTTPS authentication response",reason="auth_response_invalid")
+        try:
+            return parse_ticket(headers[0])
+        except TicketError:
+            raise TicketError("Invalid HTTPS authentication ticket",reason="auth_response_invalid") from None

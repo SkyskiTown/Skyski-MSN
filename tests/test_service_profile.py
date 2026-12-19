@@ -1,7 +1,7 @@
 import unittest
 
 from crosstalk import AUTH_ENDPOINT, DISPATCH_HOST
-from service_profile import ServiceProfile, validate_ipv4
+from service_profile import ServiceProfile, validate_ipv4,NEXUS_HOST
 from msn_client import MsnClient
 from msnp_wire import ProtocolError
 
@@ -35,7 +35,9 @@ class ProfileTests(unittest.TestCase):
 
     def test_backup_never_reuses_crosstalk_endpoints(self):
         for host, endpoint in ((DISPATCH_HOST, "https://auth.example.invalid/login2.srf"),
-                               ("backup.example.invalid", AUTH_ENDPOINT)):
+                               ("backup.example.invalid", AUTH_ENDPOINT),
+                               (NEXUS_HOST,"https://auth.example.invalid/login2.srf"),
+                               ("backup.example.invalid","https://"+NEXUS_HOST+"/rdr/pprdr.asp")):
             with self.assertRaises(ValueError):
                 ServiceProfile.selfhost(dispatch_host=host, confirmed_auth_endpoint=endpoint)
 

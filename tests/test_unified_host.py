@@ -377,6 +377,24 @@ class UnifiedTests(unittest.TestCase):
             self.assertEqual(self.email(h,"/v1/admin/revoke-actor",{"actor":EMAIL_ACTOR},ADMIN)[0],200)
             self.assertFalse(h.runtime.actor_granted(EMAIL_ACTOR,*DEST).result(3))
 
+    def test_server_login_diagnostics_are_sanitized_and_do_not_fallback(self):
+        from msnp_login import LoginRejected
+        from passport_twn import TicketError
+        h,w=self.host(False,False)
+        for error,expected in ((LoginRejected(926),"account_verification_required"),
+                               (TicketError("synthetic-private-info",reason="auth_tls_error"),"auth_tls_error"),
+                               (LoginRejected(800),"server_rate_limited")):
+            with patch.object(BridgeClient,"login",side_effect=error):
+                self.assertEqual(w.post("/api/connect",{"provider":"crosstalk",
+                     "password":"synthetic-password","confirm_legacy_tcp":True})[0],202)
+                wait_for(lambda:w.post("/api/status")[1]["login"]==expected)
+            status=w.post("/api/status")[1]
+            self.assertEqual(status["state"],"offline")
+            self.assertEqual(status["error"],expected)
+            self.assertNotIn("synthetic-private-info",json.dumps(w.post("/api/events",{"after":0})[1]))
+            self.assertNotIn("synthetic-password",json.dumps(status))
+        self.assertEqual([c.provider for c in self.clients],["crosstalk"]*3)
+
     def test_failed_login_never_tries_backup_or_leaks_password(self):
         h,w=self.host(False,False)
         self.assertEqual(w.post("/api/connect",{"provider":"crosstalk","password":"bad-test-password",

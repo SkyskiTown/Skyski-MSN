@@ -4,7 +4,7 @@
 
 ## 下一步计划
 
-当前优先完成 **Telegram ↔ CrossTalk**，暂缓 Minecraft、Email 与自建备用服务。实际账号验收步骤与安全前置条件见 [Telegram/CrossTalk 验收](docs/TG-CROSSTALK-ACCEPTANCE.md)。
+当前优先完成 **Telegram ↔ CrossTalk**，暂缓 Minecraft、Email 与自建备用服务。实际账号验收步骤与安全前置条件见 [Telegram/CrossTalk 验收](docs/TG-CROSSTALK-ACCEPTANCE.md)。在本机使用 `python msn_console.py --preflight-crosstalk` 可先检查官方 Nexus 与 MSNP9 版本协商；不需要账号、密码或其他配置，不进行实际登录。
 
 1. 完善共用客户端并确认 CrossTalk 官方现行认证端点与第三方客户端使用规则。使用经许可的测试账户正常联调登录、联系人、双向消息、退出与单次重新登录（不做公共服务压力测试）。
 2. 完善独立的自建备用服务，验证其兼容共用客户端。备用服务独立部署、默认不启用，不自动转移公共服务的账号、密码、联系人或未确认消息。
@@ -25,7 +25,7 @@
 - `outbound_policy.py`：参考 CrossTalk 条款的本地统一出站检查及防刷屏规则，支持管理员追加短语和域名拒绝清单。见 [MSN 出站内容规则](docs/OUTBOUND-POLICY.md)。
 - `unified_host.py` 与 `management_web.py`：单一 MSN runtime、Email 和 Telegram 工作线程、本机 Web 管理及显式连接，默认不登录；Dockerfile / Compose 为 Debian/Linux 开发部署。
 - `client_config.py` 与 `msn_console.py`：无密码配置与本地交互式诊断入口，用于后续经许可的真实服务普通功能联调；没有 Web 监听或默认登录。
-- `passport_twn.py`：明确指定 HTTPS 认证地址，证书和主机名验证、不跟随认证重定向。
+- `passport_twn.py`：明确指定 HTTPS 认证地址，证书和主机名验证、不跟随认证重定向；`crosstalk_preflight.py`：显式无凭据核查 Nexus 返回值以及 MSNP9 支持，仅检查已知固定入口，不追随服务广告地址。
 - `msnp_*.py`：协议编解码和传输，按服务和端口角色核验跳转地址，CrossTalk 不允许连接私有 IP。
 - `tests/`：独立协议帧、局部套接字、故障注入、权限及服务切换回归，无需容器、数据库、真实账户或公共服务。
 - `upstream.json` 与 `tools/audit_candidate.py`：保留 AZUL 候选镜像的可追溯源码核验，不安装、不执行、不部署 AZUL；旧自建实验留在 Git 历史中。
