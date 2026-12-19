@@ -119,7 +119,7 @@ class StorePolicyTests(unittest.TestCase):
                 self.assertIsNone(store.pending_body(EMAIL_ACTOR,job_id))
             finally:store.close()
             with closing(sqlite3.connect(path)) as con:
-                self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0],3)
+                self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0],4)
                 self.assertIsNone(con.execute("SELECT body FROM jobs").fetchone()[0])
 
     def test_rule_change_does_not_resurrect_old_job(self):

@@ -87,7 +87,7 @@ class ManagementAPI:
         except (CancelledError,TimeoutError):
             return 503,{"error":"operation_result_unknown"}
 
-    def _binding_target(self,platform,subject,provider=None):
+    def _binding_target(self,platform,subject,provider=None,*,allow_stranger=False):
         # Only adapters with an implemented authenticated input path.
         if platform == "telegram":
             if provider is not None or self.host.telegram is None:
@@ -98,7 +98,7 @@ class ManagementAPI:
                 raise PermissionError()
             cfg = self._configs[provider]
             target = Identity.msn(provider,cfg.account,subject)
-            if target.subject not in cfg.allowed_peers:
+            if target.subject not in cfg.allowed_peers and not allow_stranger:
                 raise PermissionError()
             return target
         raise ValueError("Unsupported binding platform")
@@ -147,11 +147,14 @@ class ManagementAPI:
             return 200,{"contacts":[asdict(c) for c in page],
                         "next":page[-1].id if len(page)==100 else None}
         if path=="/api/identity/challenge":
-            _fields(b,("platform","subject"),("provider","source"))
+            _fields(b,("platform","subject"),("provider","source","auto_add"))
             book=self.host.identities
             if book is None:
                 raise RuntimeOperationError("identity_unavailable")
-            target=self._binding_target(b["platform"],b["subject"],b.get("provider"))
+            automatic=b.get("auto_add",False)
+            if type(automatic) is not bool or (automatic and b["platform"]!="msn"):
+                raise ValueError()
+            target=self._binding_target(b["platform"],b["subject"],b.get("provider"),allow_stranger=automatic)
             source=b.get("source")
             args={}
             if source is not None:
@@ -163,11 +166,12 @@ class ManagementAPI:
                 if key is None:
                     raise PermissionError()
                 provider=key.issuer.split(":",1)[0] if key.platform=="msn" else None
-                if self._binding_target(key.platform,key.subject,provider)!=key:
+                if self._binding_target(key.platform,key.subject,provider,allow_stranger=True)!=key:
                     raise PermissionError()
                 args=dict(contact_id=view.id,revision=view.revision,source_platform=key.platform)
-            token=book.prepare(target,**args)
-            return 201,{"command":"绑定 "+token,"expires_in":CHALLENGE_TTL,"source_first":source is not None}
+            token=book.prepare(target,auto_add=automatic,**args)
+            return 201,{"command":"绑定 "+token,"expires_in":CHALLENGE_TTL,"source_first":source is not None,
+                        "auto_add":automatic}
         if path=="/api/contact/change":
             _fields(b,("generation","peer","action"))
             ident=_await(r.change_contact(self._ref(b),b["action"],b["peer"]))
@@ -196,6 +200,12 @@ class ManagementAPI:
                 for binding in cfg.bindings:
                     version,granted = _await(r.telegram_grant_view(binding.actor(cfg.bot_id),*binding.destination))
                     bindings.append(dict(asdict(binding),version=version,granted=granted))
+                for actor,provider,account,peer in _await(r.automatic_bindings()):
+                    prefix=f"telegram:{cfg.bot_id}."
+                    if actor.startswith(prefix):
+                        version,granted=_await(r.telegram_grant_view(actor,provider,account,peer))
+                        bindings.append(dict(user_id=int(actor[len(prefix):]),provider=provider,account=account,peer=peer,
+                                             receive=True,version=version,granted=granted,dynamic=True))
             return 200,{"bindings":bindings}
         if path=="/api/telegram/grant":
             _fields(b,("user_id","allowed","version"))
@@ -204,10 +214,17 @@ class ManagementAPI:
                 raise PermissionError()
             user = _integer(b["user_id"],1,2**53-1)
             binding = next((x for x in cfg.bindings if x.user_id==user),None)
-            if binding is None or type(b["allowed"]) is not bool:
+            if type(b["allowed"]) is not bool:
                 raise ValueError()
-            _await(r.telegram_grant(binding.actor(cfg.bot_id),*binding.destination,b["allowed"],
-                                    _integer(b["version"],0,2**53-1)))
+            if binding is None:
+                actor=f"telegram:{cfg.bot_id}.{user}"
+                row=next((row for row in _await(r.automatic_bindings()) if row[0]==actor),None)
+                if row is None or b["allowed"]:
+                    raise PermissionError()
+                _await(r.telegram_grant(*row,False,_integer(b["version"],0,2**53-1)))
+            else:
+                _await(r.telegram_grant(binding.actor(cfg.bot_id),*binding.destination,b["allowed"],
+                                        _integer(b["version"],0,2**53-1)))
             return 200,{"updated":True}
         return 404,{"error":"not_found"}
 

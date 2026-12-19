@@ -144,6 +144,8 @@ class ContactView:
 class BindingResult:
     status: str
     contact: ContactView
+    auto_add: bool = False
+    auto_telegram: bool = False
 
 
 class BindingDenied(PermissionError):
@@ -210,8 +212,11 @@ class IdentityBook:
                         expires INTEGER NOT NULL, UNIQUE(contact,platform), UNIQUE(platform,issuer,subject))""")
                     db.execute("PRAGMA application_id="+str(_APP_ID))
                     db.execute("PRAGMA user_version=1")
-                elif app != _APP_ID or version != 1:
+                elif app != _APP_ID or version not in (1,2):
                     raise ValueError("Unrecognized identity database")
+                if version in (0,1):
+                    db.execute("ALTER TABLE challenges ADD COLUMN auto_add INTEGER NOT NULL DEFAULT 0 CHECK(auto_add IN (0,1))")
+                    db.execute("PRAGMA user_version=2")
                 # Restart revokes all outstanding proofs, including after clock changes.
                 db.execute("DELETE FROM challenges")
         except BaseException:
@@ -302,11 +307,15 @@ class IdentityBook:
             rows = db.execute("SELECT id FROM contacts WHERE id>? ORDER BY id LIMIT ?", (after, limit)).fetchall()
             return tuple(self._view(db, r[0]) for r in rows)
 
-    def _challenge(self, db, target, view, source, approved, now):
-        if self._row(db, target) is not None:
-            raise BindingDenied("Binding unavailable")
+    def _challenge(self, db, target, view, source, approved, now, auto_add=False):
+        row=self._row(db,target)
         ident, revision = (view.id, view.revision) if view else (None, None)
-        if view and any(x.identity.platform == target.platform for x in view.identities):
+        # The explicit auto-add flow may reverify a known MSN identity after
+        # an interrupted membership change. It cannot attach it elsewhere.
+        reverify=bool(auto_add and row is not None and row["contact"]==ident)
+        if row is not None and not reverify:
+            raise BindingDenied("Binding unavailable")
+        if view and any(x.identity.platform == target.platform for x in view.identities) and not reverify:
             raise BindingDenied("Binding unavailable")
         db.execute("DELETE FROM challenges WHERE expires<=? OR issued>?", (now, now))
         # Replace a proof for this contact/slot, but do not hijack pending
@@ -319,9 +328,9 @@ class IdentityBook:
             raise BindingDenied("Binding unavailable")
         token = secrets.token_urlsafe(32)
         digest = hashlib.sha256(token.encode("ascii")).hexdigest()
-        db.execute("INSERT INTO challenges VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        db.execute("INSERT INTO challenges VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (digest, ident, revision, *target.key(), *(source.key() if source else (None,None,None)),
-                    int(approved), now, now+CHALLENGE_TTL))
+                    int(approved), now, now+CHALLENGE_TTL,int(auto_add)))
         return token
 
     def issue(self, authenticated_source, expected_target):
@@ -333,18 +342,21 @@ class IdentityBook:
                 raise BindingDenied("Binding unavailable")
             return self._challenge(db, target, self._view(db, row["contact"]), source, True, int(self._clock()))
 
-    def prepare(self, target, *, contact_id=None, revision=None, source_platform=None):
+    def prepare(self, target, *, contact_id=None, revision=None, source_platform=None, auto_add=False):
         """Owner-only issuance. Existing associations need fresh source proof.
 
         No identity is created until an authenticated target submits the code.
         For an existing contact the chosen verified source must submit it first.
         """
         target = self._identity(target)
+        if type(auto_add) is not bool or (auto_add and target.platform!="msn"):
+            raise ValueError("Automatic contact verification requires MSN")
         with self._tx() as db:
             if contact_id is None:
                 if revision is not None or source_platform is not None:
                     raise ValueError("Invalid source")
-                view, source = None, None
+                row=self._row(db,target) if auto_add else None
+                view, source = (self._view(db,row["contact"]) if row else None), None
             else:
                 if (not isinstance(contact_id, str) or not re.fullmatch(r"[a-f0-9]{32}", contact_id)
                         or type(revision) is not int or revision < 1 or source_platform not in PLATFORMS):
@@ -355,9 +367,29 @@ class IdentityBook:
                 source = next((x.identity for x in view.identities if x.identity.platform == source_platform), None)
                 if source is None:
                     raise BindingDenied("Binding unavailable")
-            return self._challenge(db, target, view, source, source is None, int(self._clock()))
+            return self._challenge(db, target, view, source, source is None, int(self._clock()),auto_add)
 
-    def redeem(self, authenticated_target, token, name=None):
+    def pending_msn_offer(self, provider, account, peer):
+        """Opaque offer identifier for an exact, approved, unexpired target."""
+        target=Identity.msn(provider,account,peer)
+        with self._tx() as db:
+            row=db.execute("SELECT * FROM challenges WHERE platform=? AND issuer=? AND subject=?",target.key()).fetchone()
+            now=int(self._clock())
+            if row is None or not row["auto_add"] or not row["approved"] or not row["issued"]<=now<row["expires"]:
+                return None
+            if row["contact"]:
+                view=self._view(db,row["contact"])
+                if view is None or view.revision!=row["revision"]:
+                    return None
+            return row["digest"]
+
+    def cancel_msn_offers(self, provider, account, peer):
+        target=Identity.msn(provider,account,peer)
+        with self._tx() as db:
+            db.execute("""DELETE FROM challenges WHERE (platform=? AND issuer=? AND subject=?)
+                OR (source_platform=? AND source_issuer=? AND source_subject=?)""",(*target.key(),*target.key()))
+
+    def redeem(self, authenticated_target, token, name=None, *, expected_offer=None):
         target = self._identity(authenticated_target)
         if not isinstance(token, str) or not TOKEN_PATTERN.fullmatch(token):
             raise BindingDenied("Binding unavailable")
@@ -366,6 +398,8 @@ class IdentityBook:
             now = int(self._clock())
             row = db.execute("SELECT * FROM challenges WHERE digest=?", (digest,)).fetchone()
             if row is None or not row["issued"] <= now < row["expires"]:
+                raise BindingDenied("Binding unavailable")
+            if expected_offer is not None and (digest!=expected_offer or not row["auto_add"] or not row["approved"]):
                 raise BindingDenied("Binding unavailable")
             ident = row["contact"]
             view = self._view(db, ident) if ident else None
@@ -380,10 +414,16 @@ class IdentityBook:
                 db.execute("UPDATE identities SET name=? WHERE platform=? AND issuer=? AND subject=?",
                            (_name(target,name),*target.key()))
                 return BindingResult("source_verified",self._view(db,ident))
+            existing=self._row(db,target)
+            reverify=bool(row["auto_add"] and existing is not None and existing["contact"]==ident)
             if (not row["approved"] or tuple(row[k] for k in ("platform","issuer","subject")) != target.key()
-                    or self._row(db,target) is not None or
-                    (view is not None and any(x.identity.platform == target.platform for x in view.identities))):
+                    or (existing is not None and not reverify) or
+                    (view is not None and any(x.identity.platform == target.platform for x in view.identities) and not reverify)):
                 raise BindingDenied("Binding unavailable")
+            if reverify:
+                db.execute("DELETE FROM challenges WHERE contact=?",(ident,))
+                db.execute("UPDATE identities SET name=? WHERE platform=? AND issuer=? AND subject=?",(_name(target,name),*target.key()))
+                return BindingResult("reverified",self._view(db,ident),True,source[0]=="telegram")
             if ident is None:
                 if db.execute("SELECT count(*) FROM contacts").fetchone()[0] >= MAX_CONTACTS:
                     raise BindingDenied("Contact limit")
@@ -396,7 +436,7 @@ class IdentityBook:
                 db.execute("DELETE FROM challenges WHERE contact=?", (ident,))
                 status = "linked"
             db.execute("INSERT INTO identities VALUES(?,?,?,?,?)", (*target.key(), _name(target,name), ident))
-            return BindingResult(status,self._view(db,ident))
+            return BindingResult(status,self._view(db,ident),bool(row["auto_add"]),bool(row["auto_add"]) and source[0]=="telegram")
 
     def unlink(self, authenticated, *, expected_revision):
         """Trusted adapter/owner with current revision; not a chat grant API."""

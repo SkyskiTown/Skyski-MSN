@@ -47,3 +47,7 @@ finally:
 运行线程须独立于 MSN 后台所有者。Telegram 请求的超时会使停止等待延迟；不要把 stop 已设置当作线程已退出。命令失败、权限撤销、切换备用服务时，未完成的任务保留原路由及实际状态；只有 pending 且聊天可用的授权任务自动走一次持久化派发。当前没有自动发回 Telegram 的“已读”或“送达”通知，不能把 MSN ACK 当作已读。
 
 Bot API 参考：https://core.telegram.org/bots/api （getMe、getUpdates、sendMessage）。本阶段只使用上述公开接口，CI 通过注入的本地模拟返回验证协议、TLS 配置、权限、去重、错误处理、游标断点与双向桥接，不连接 Telegram 或 CrossTalk 公共服务。
+
+## 自动验证路由
+
+除静态配置外，启用 MSN 自动添加时，选择已验证 TG 来源、完成准确双端证明且收到服务器 FL/AL 确认后，独立动态路由可双向收发。与静态路由冲突时不自动授权；自动路由仅在对应 MSN 连接在线且通过好友状态核验后展示。撤权后需新的双端证明，不允许直接复活旧路由。真实 Telegram/CrossTalk 联调尚未完成。见 [身份绑定](IDENTITY-BINDING.md)。

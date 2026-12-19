@@ -138,8 +138,8 @@ $("message").addEventListener("submit",event=>{
 $("resync").addEventListener("click",()=>{if(gap){cursor=gap.oldest-1;gap=null;pendingContact=null;$("resync").hidden=true;$("events").replaceChildren();refresh()}});
 async function renderBindings(session){
   const data=await api("/api/telegram",{},session);
-  const rows=data.bindings.map(b=>{const row=node("div","","binding");row.append(node("span",b.user_id+" · "+b.provider+" · "+b.peer+" · "+(b.receive?"双向":"仅发送")));
-    const control=node("button",b.granted?"撤权":"授权","secondary");control.type="button";control.addEventListener("click",()=>action(async s=>{await api("/api/telegram/grant",{user_id:b.user_id,allowed:!b.granted,version:b.version},s);await renderBindings(s);feedback("授权已更新")}));row.append(control);return row});
+  const rows=data.bindings.map(b=>{const row=node("div","","binding");row.append(node("span",b.user_id+" · "+b.provider+" · "+b.peer+" · "+(b.receive?"双向":"仅发送")+(b.dynamic?" · 自动绑定":"")));
+    const control=node("button",b.granted?"撤权":"授权","secondary");control.type="button";control.disabled=!!b.dynamic&&!b.granted;control.addEventListener("click",()=>action(async s=>{await api("/api/telegram/grant",{user_id:b.user_id,allowed:!b.granted,version:b.version},s);await renderBindings(s);feedback("授权已更新")}));row.append(control);return row});
   $("bindings").replaceChildren(...(rows.length?rows:[node("p","没有配置 Telegram 绑定","hint")]));
 }
 $("bindings-refresh").addEventListener("click",()=>action(renderBindings));
@@ -170,18 +170,19 @@ async function renderIdentities(session,after=""){
 $("identities-refresh").addEventListener("click",()=>action(s=>renderIdentities(s)));
 $("identities-next").addEventListener("click",()=>{if(identityNext)action(s=>renderIdentities(s,identityNext))});
 
+$("identity-platform").addEventListener("change",()=>$("identity-auto-row").hidden=$("identity-platform").value!=="msn");
 $("identity-form").addEventListener("submit",event=>{
   event.preventDefault();if(busy||!key)return;
   const platform=$("identity-platform").value,source=identitySources.get($("identity-source").value);
   const body={platform,subject:$("identity-subject").value.trim()};
-  if(platform==="msn")body.provider=$("service").value;
+  if(platform==="msn"){body.provider=$("service").value;body.auto_add=$("identity-auto").checked}
   if(source)body.source=source;
   $("identity-result").hidden=true;$("identity-code").value="";
   action(async session=>{
     const data=await api("/api/identity/challenge",body,session);
     $("identity-subject").value="";
     $("identity-code").value=data.command;
-    $("identity-instructions").textContent=(data.source_first?"先使用所选已验证身份发送该语句，再使用目标身份发送。":"使用目标身份向桥接账户私聊发送该语句。")+" 10 分钟内有效；切勿公开或转发给其他联系人。关联不代表聊天已获授权。";
+    $("identity-instructions").textContent=(data.source_first?"先使用所选已验证身份发送该语句，再使用目标身份发送。":"使用目标身份向桥接账户私聊发送该语句。")+" 10 分钟内有效；切勿公开或转发给其他联系人。"+(data.auto_add?"需等待服务端确认好友添加后才开启聊天。":"关联不代表聊天已获授权。");
     $("identity-result").hidden=false;feedback("已签发一次性绑定码");
   });
 });

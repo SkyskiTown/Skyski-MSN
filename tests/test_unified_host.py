@@ -67,11 +67,13 @@ class UnifiedTests(unittest.TestCase):
         self.api=Api()
         self.clients=[]
         self.gate=None
+        self.persisted_roster={}
 
     def runtime_factory(self,*a,**kw):
         def factory(*args,**kwargs):
             c=BridgeClient(*args,**kwargs,gate=self.gate)
             self.clients.append(c)
+            if c.provider=="crosstalk":c.roster_fixture.update(self.persisted_roster)
             return c
         return ClientRuntime(*a,**kw,_manager_factory=lambda p,b:ConnectionManager(p,b,_client_factory=factory))
 
@@ -390,6 +392,51 @@ class UnifiedTests(unittest.TestCase):
         w.post("/api/contact/change",{"generation":gen,"peer":PEER,"action":"block"})
         wait_for(lambda:not h.runtime.actor_granted(TG_ACTOR,*DEST).result(3))
         self.assertEqual(h.identities.find(msn).id,view.id)
+
+    def test_auto_msn_http_dynamic_grant_restart_and_revoke(self):
+        # Actual management HTTP API, persistent databases and background
+        # Telegram worker; the remote roster and transport are synthetic.
+        self.telegram=TelegramConfig(BOT,())
+        h,w=self.host(False,True)
+        gen=self.connect(h,w)
+        peer="new-auto@example.invalid"
+        dest=("crosstalk",ACCOUNT,peer)
+        tg=Identity.telegram(BOT,USER)
+        view=h.identities.register(tg,"Verified TG")
+        target={"platform":"msn","provider":"crosstalk","subject":peer,"auto_add":True,
+                "source":{"contact_id":view.id,"revision":view.revision,"platform":"telegram"}}
+        status,body=w.post("/api/identity/challenge",target)
+        self.assertEqual(status,201)
+        self.assertTrue(body["auto_add"])
+        self.api.updates=[update(1,body["command"])]
+        wait_for(lambda:h.identities.pending_msn_offer(*dest) is not None)
+        digest=h.identities.pending_msn_offer(*dest)
+        self.clients[-1].events=[("binding_message",peer,"Nick",body["command"],digest)]
+        wait_for(lambda:any(e.kind=="binding_chat_enabled" for e in h.runtime.events().records))
+        rows=w.post("/api/contacts",{"generation":gen})[1]["contacts"]
+        self.assertTrue(next(c for c in rows if c["account"]==peer)["eligible"])
+        binding=w.post("/api/telegram")[1]["bindings"][0]
+        self.assertTrue(binding["dynamic"] and binding["granted"])
+        self.assertEqual(binding["peer"],peer)
+        self.assertNotIn(body["command"],str(w.post("/api/events",{"after":0})[1]))
+        self.persisted_roster={peer:self.clients[-1].roster_fixture[peer]}
+        h.close()
+        h2,w2=self.host(False,True)
+        self.assertEqual(w2.post("/api/telegram")[1]["bindings"],[])
+        self.connect(h2,w2)
+        wait_for(lambda:h2.runtime.automatic_bindings().result(3)==((TG_ACTOR,*dest),))
+        binding=w2.post("/api/telegram")[1]["bindings"][0]
+        self.assertEqual(w2.post("/api/telegram/grant",{"user_id":USER,"allowed":False,"version":binding["version"]})[0],200)
+        self.assertFalse(h2.runtime.actor_granted(TG_ACTOR,*dest).result(3))
+        self.assertEqual(w2.post("/api/telegram")[1]["bindings"],[])
+        self.assertEqual(w2.post("/api/telegram/grant",{"user_id":USER,"allowed":True,"version":binding["version"]})[0],403)
+        # Loss of the remote roster cannot resurrect the auto route.
+        h2.close()
+        self.persisted_roster={}
+        h3,w3=self.host(False,True)
+        self.connect(h3,w3)
+        self.assertEqual(h3.runtime.automatic_bindings().result(3),())
+        self.assertFalse(h3.runtime.actor_granted(TG_ACTOR,*dest).result(3))
 
     def test_identity_challenge_never_authorizes_or_logs_secret_without_bridge(self):
         h,w=self.host(False,False)

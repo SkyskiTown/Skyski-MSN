@@ -15,7 +15,7 @@
 - `crosstalk.py`：首选公共服务的兼容入口；`service_profile.py` 固定 CrossTalk 候选端点、独立配置备用服务的地址及端口。
 - `connection_manager.py`：同一时刻只连接明确选择的一个服务，切换和重新登录使用全新连接标识及单独输入的凭据。旧连接指令无法路由至新连接；未知投递不自动发送第二次。
 - `client_runtime.py`：由单一后台线程管理协议连接，提供线程安全的命令、联系人视图、状态及事件接口；启动本身不会连接服务。
-- `identity_book.py`：独立持久身份库、MC > TG > MSN 显示名称选择、按认证来源分隔身份、定向一次性证明与双端确认；已接入本机 Web 签发、TG 与现有获准 MSN 私聊验证。身份关联不自动授予桥接权限；MC / Email 验证适配器和陌生 MSN 自动添加仍待开发。见 [身份与绑定](docs/IDENTITY-BINDING.md)。
+- `identity_book.py`：独立持久身份库、MC > TG > MSN 显示名称选择、按认证来源分隔身份、定向一次性证明与双端确认；已接入本机 Web 签发、TG、获准 MSN 私聊及专用陌生 MSN 验证会话；明确启用自动添加的定向证明经过服务器 FL/AL 完整确认后可开启聊天，TG 来源也需先提交证明才可自动授权。MC / Email 真实验证适配器仍待开发。见 [身份与绑定](docs/IDENTITY-BINDING.md)。
 - `outbox.py`：可选 SQLite 持久化任务、Email/Telegram 用户独立 MSN 授权、幂等请求、一次性派发及 ACK 状态；不自动启用或重投未知任务。
 - `telegram_bot.py` 与 `telegram_bridge.py`：Telegram Bot API HTTPS 客户端、显式私聊绑定以及双向桥接适配器；仅离线回归通过，未进行真实 Bot 联调。
 - `email_adapter.py`：兼容现有 Suite Email 私有 IM 接口、双密钥与独立授权、版本冲突、整用户撤权、队列派发及出站状态。入站历史、旧 UI 请求去重及完整 Email/Console 联调仍待开发。
@@ -27,7 +27,7 @@
 - `tests/`：独立协议帧、局部套接字、故障注入、权限及服务切换回归，无需容器、数据库、真实账户或公共服务。
 - `upstream.json` 与 `tools/audit_candidate.py`：保留 AZUL 候选镜像的可追溯源码核验，不安装、不执行、不部署 AZUL；旧自建实验留在 Git 历史中。
 
-**当前仅完成离线协议和管理核心验证。** MSN 联系人添加、删除、屏蔽和解除屏蔽已实现离线协议及 Web 管理，尚待真实服务验收；绑定语句自动添加尚未实现。见 [联系人管理](docs/CONTACTS.md)。 自建备用服务端本身、真实 CrossTalk 账户联调、Telegram 真实服务、真实 Email/Console 组合联调、独立 Windows 桌面 GUI 及真实 Linux Docker/Web 部署尚未完成验收；不能作为生产版使用。
+**当前仅完成离线协议和管理核心验证。** MSN 联系人添加、删除、屏蔽和解除屏蔽已实现离线协议及 Web 管理，绑定语句自动添加与 TG 双向动态授权已通过离线协议测试；均尚待真实服务验收。见 [联系人管理](docs/CONTACTS.md)。 自建备用服务端本身、真实 CrossTalk 账户联调、Telegram 真实服务、真实 Email/Console 组合联调、独立 Windows 桌面 GUI 及真实 Linux Docker/Web 部署尚未完成验收；不能作为生产版使用。
 
 调用示例及边界见 [共用客户端架构](docs/CLIENT-ARCHITECTURE.md)、[后台运行及本地联调](docs/RUNTIME.md)、[持久化投递与独立授权](docs/OUTBOX.md)、[Telegram 桥接](docs/TELEGRAM.md)、[Email 接入](docs/EMAIL.md)、[统一宿主及本机管理](docs/UNIFIED-HOST.md)，历史协议审查见 [直接客户端审查](docs/DIRECT-CLIENT-AUDIT.md)。
 

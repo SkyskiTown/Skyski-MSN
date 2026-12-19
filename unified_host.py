@@ -153,7 +153,10 @@ class UnifiedHost:
                 self.identities = IdentityBook(self.folder/"identities.sqlite")
             except BindingDenied:
                 raise RuntimeOperationError("identity_unavailable") from None
-            self.runtime.attach_identity_book(self.identities)
+            self.runtime.attach_identity_book(self.identities,
+                telegram_bot_id=self.telegram.bot_id if self.telegram else None,
+                telegram_bindings=tuple((b.actor(self.telegram.bot_id),*b.destination)
+                                        for b in self.telegram.bindings) if self.telegram else ())
             if self._email_keys is not None:
                 api = EmailAPI(self.runtime,self.config,*self._email_keys,can_send=self._email_ok)
                 self._email_server = EmailServer(api,self._email_port)

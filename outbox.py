@@ -147,8 +147,14 @@ class DurableOutbox:
                 if version in (0,1,2):
                     db.execute("ALTER TABLE jobs ADD COLUMN rejection TEXT CHECK(rejection IS NULL OR rejection IN ('policy_blocked','rate_limited'))")
                     db.execute("PRAGMA user_version=3")
-                elif version!=3:
+                elif version not in (3,4):
                     raise ValueError("Unsupported outbox schema")
+                if version in (0,1,2,3):
+                    db.execute("""CREATE TABLE auto_contacts (
+                        provider TEXT NOT NULL,account TEXT NOT NULL,peer TEXT NOT NULL,
+                        contact TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),
+                        actor TEXT UNIQUE,PRIMARY KEY(provider,account,peer))""")
+                    db.execute("PRAGMA user_version=4")
                 self._recover(db)
                 # A former version/config may have queued content now blocked.
                 # Cancel without network access, before starting any adapter.
@@ -246,6 +252,9 @@ class DurableOutbox:
 
     @staticmethod
     def _revoke_write(db, actor, destination):
+        # Revoking a dynamic bridge grant must not cause it to be restored
+        # from the persistent automatic-contact catalog after reconnect.
+        db.execute("UPDATE auto_contacts SET actor=NULL WHERE actor=? AND provider=? AND account=? AND peer=?",(actor,*destination))
         db.execute("""UPDATE grants SET epoch=epoch+1,enabled=0
                       WHERE actor=? AND provider=? AND account=? AND peer=? AND enabled=1""",
                    (actor, *destination))
@@ -258,6 +267,51 @@ class DurableOutbox:
         with self._tx() as db:
             self._grant_write(db, actor, destination)
             self._bump(db, actor)
+
+    def auto_contacts(self):
+        with self._tx() as db:
+            return tuple(tuple(r) for r in db.execute(
+                "SELECT provider,account,peer,contact,revision,actor FROM auto_contacts ORDER BY provider,account,peer"))
+
+    def activate_auto_contact(self, provider, account, peer, contact, revision, actor=None):
+        destination=route(provider,account,peer)
+        if (not isinstance(contact,str) or not re.fullmatch(r"[a-f0-9]{32}",contact)
+                or type(revision) is not int or revision<1):
+            raise ValueError("Invalid verified contact")
+        if actor is not None and (not isinstance(actor,str) or not re.fullmatch(r"telegram:[1-9][0-9]*\.[1-9][0-9]*",actor)):
+            raise ValueError("Invalid automatic Telegram actor")
+        if actor is not None:
+            actor_id(actor)
+        with self._tx() as db:
+            old=db.execute("SELECT actor FROM auto_contacts WHERE provider=? AND account=? AND peer=?",destination).fetchone()
+            if old is None and db.execute("SELECT count(*) FROM auto_contacts").fetchone()[0]>=200:
+                raise PermissionError("Automatic contact limit")
+            if actor is not None and db.execute("SELECT 1 FROM auto_contacts WHERE actor=? AND NOT(provider=? AND account=? AND peer=?)",
+                                                (actor,*destination)).fetchone():
+                raise PermissionError("Ambiguous automatic Telegram binding")
+            if old is not None and old[0] is not None:
+                self._revoke_write(db,old[0],destination)
+                self._bump(db,old[0])
+            db.execute("""INSERT INTO auto_contacts VALUES(?,?,?,?,?,?)
+                ON CONFLICT(provider,account,peer) DO UPDATE SET contact=excluded.contact,
+                revision=excluded.revision,actor=excluded.actor""",(*destination,contact,revision,actor))
+            if actor is not None:
+                # New verified proof, new authorization epoch; old queued
+                # messages may not be revived by a re-verification.
+                self._revoke_write(db,actor,destination)
+                db.execute("UPDATE auto_contacts SET actor=? WHERE provider=? AND account=? AND peer=?",(actor,*destination))
+                self._grant_write(db,actor,destination)
+                self._bump(db,actor)
+
+    def drop_auto_contact(self, provider, account, peer):
+        destination=route(provider,account,peer)
+        with self._tx() as db:
+            old=db.execute("SELECT actor FROM auto_contacts WHERE provider=? AND account=? AND peer=?",destination).fetchone()
+            if old is not None:
+                if old[0] is not None:
+                    self._revoke_write(db,old[0],destination)
+                    self._bump(db,old[0])
+                db.execute("DELETE FROM auto_contacts WHERE provider=? AND account=? AND peer=?",destination)
 
     def configure_email_routes(self, destinations):
         """Persist the owner's config catalog, invalidate stale pages and revoke
@@ -287,6 +341,7 @@ class DurableOutbox:
                 raise ValueError("Invalid Telegram binding actor")
             allowed.add((actor,*route(provider,account,peer)))
         with self._tx() as db:
+            allowed.update(tuple(row) for row in db.execute("SELECT actor,provider,account,peer FROM auto_contacts WHERE actor IS NOT NULL"))
             rows = db.execute("""SELECT actor,provider,account,peer FROM grants
                                  WHERE actor LIKE 'telegram:%' AND enabled=1""").fetchall()
             for row in rows:
@@ -362,10 +417,12 @@ class DurableOutbox:
             db.execute("""UPDATE jobs SET status='cancelled',body=NULL,updated_at=?
                           WHERE provider=? AND account=? AND peer=? AND status='pending'""",
                        (int(time.time()),*destination))
+            db.execute("DELETE FROM auto_contacts WHERE provider=? AND account=? AND peer=?",destination)
 
     def revoke_all(self, actor):
         actor = actor_id(actor)
         with self._tx() as db:
+            db.execute("UPDATE auto_contacts SET actor=NULL WHERE actor=?",(actor,))
             revoked = db.execute("UPDATE grants SET enabled=0,epoch=epoch+1 WHERE actor=? AND enabled=1",
                                  (actor,)).rowcount
             cancelled = db.execute("""UPDATE jobs SET status='cancelled',body=NULL,updated_at=?

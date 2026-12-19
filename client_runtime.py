@@ -13,6 +13,7 @@ from queue import Empty, Full, Queue
 from itertools import islice
 from math import isfinite
 from threading import Event as Signal, Lock, Thread, current_thread
+import time
 
 from connection_manager import AccountConfig, ConnectionManager, ConnectionRef, DeliveryRef
 from msnp_roster import address, CONTACT_ACTIONS
@@ -119,6 +120,13 @@ class ClientRuntime:
         self._outbox_path = outbox_path
         self._outbox = None
         self._identity_book = None
+        self._manager = None
+        self._telegram_bot_id = None
+        self._static_telegram = ()
+        self._auto_known = False
+        self._active_auto = ()
+        self._auto_queue = deque()
+        self._auto_pending = None
         self._commands = Queue(command_capacity)
         self._records = deque(maxlen=event_capacity)
         self._sequence = 0
@@ -151,7 +159,7 @@ class ClientRuntime:
             self._records.append(RuntimeRecord(self._sequence,kind,connection,data,delivery,error,telegram_grants,
                                                display_name,display_source))
 
-    def attach_identity_book(self, book):
+    def attach_identity_book(self, book, *, telegram_bot_id=None, telegram_bindings=()):
         """Trusted host only, before the owner worker starts."""
         if not isinstance(book, IdentityBook):
             raise ValueError("Identity book required")
@@ -159,28 +167,162 @@ class ClientRuntime:
             if self._snapshot.state != "new" or self._identity_book is not None:
                 raise RuntimeOperationError("already_started")
             self._identity_book = book
+            self._telegram_bot_id = telegram_bot_id
+            self._static_telegram = tuple(telegram_bindings)
+
+    def _auto_view(self,ref,peer,contact,revision):
+        if self._identity_book is None:
+            return None
+        view=self._identity_book.find(Identity.msn(ref.provider,ref.account,peer))
+        return view if view is not None and (view.id,view.revision)==(contact,revision) else None
+
+    def _auto_actor(self,view,destination):
+        if self._telegram_bot_id is None:
+            return None
+        tg=next((item.identity for item in view.identities if item.identity.platform=="telegram"),None)
+        if tg is None or tg.issuer!=str(self._telegram_bot_id):
+            return None
+        actor=f"telegram:{tg.issuer}.{tg.subject}"
+        # Static owner-configured routes remain independent, even when the
+        # contact is subsequently verified. Never override their direction.
+        if any(a==actor or tuple(d)==destination for a,*d in self._static_telegram):
+            return None
+        return actor
+
+    def _reconcile_auto(self,manager):
+        if self._outbox is None or not self._auto_known:
+            return
+        rows=self._outbox.auto_contacts()
+        self._auto_known=bool(rows)
+        ref=manager.active
+        online=ref is not None and manager.online
+        roster={c.account:c for c in manager.contacts(ref)} if online and rows else {}
+        active=[]
+        for provider,account,peer,contact,revision,actor in rows:
+            cfg=self._primary if provider=="crosstalk" else self._backup
+            scope=ConnectionRef(provider,account,"")
+            view=self._auto_view(scope,peer,contact,revision)
+            if cfg is None or cfg.account!=account or view is None:
+                self._outbox.drop_auto_contact(provider,account,peer)
+                continue
+            if actor is not None and self._telegram_bot_id is not None and self._auto_actor(view,(provider,account,peer))!=actor:
+                self._outbox.revoke(actor,provider,account,peer)
+                actor=None
+            if online and (provider,account)==(ref.provider,ref.account):
+                c=roster.get(peer)
+                if c is not None and c.changing:
+                    continue
+                if c is None or not c.in_contacts or not c.in_allow_list or c.blocked:
+                    # A missing/blocked contact after reconnect is revocation,
+                    # not permission to automatically re-add it.
+                    self._outbox.revoke_destination(provider,account,peer)
+                    continue
+                active.append((provider,account,peer,contact,revision,actor))
+        self._active_auto=tuple(active)
+        if online:
+            self._publish(manager.set_automatic_peers(ref,(row[2] for row in active)))
+
+    def _cancel_binding_route(self,ref,peer):
+        if self._identity_book is not None:
+            self._identity_book.cancel_msn_offers(ref.provider,ref.account,peer)
+        self._auto_queue=deque(x for x in self._auto_queue if x[:2]!=(ref,peer))
+        if self._auto_pending is not None and self._auto_pending[:2]==(ref,peer):
+            self._auto_pending=None
+            self._append("binding_add_cancelled",ref,(peer,))
+        if self._outbox is not None:
+            self._outbox.revoke_destination(ref.provider,ref.account,peer)
+
+    def _queue_auto_add(self,ref,peer,view,auto_telegram):
+        if self._outbox is None or len(self._auto_queue)>=16 or any(q[:2]==(ref,peer) for q in self._auto_queue):
+            self._append("binding_add_rejected",ref,(peer,))
+            return
+        if self._auto_pending is not None and self._auto_pending[:2]==(ref,peer):
+            self._append("binding_add_rejected",ref,(peer,))
+            return
+        self._auto_queue.append((ref,peer,view.id,view.revision,time.monotonic()+30,auto_telegram))
+        self._append("binding_add_queued",ref,(peer,))
+
+    def _pump_auto_add(self,manager):
+        if self._auto_pending is not None or not self._auto_queue:
+            return
+        ref,peer,contact,revision,deadline,auto_telegram=self._auto_queue[0]
+        if (manager.active!=ref or not manager.online or time.monotonic()>=deadline or
+                self._auto_view(ref,peer,contact,revision) is None):
+            self._auto_queue.popleft()
+            self._append("binding_add_rejected",ref,(peer,))
+            return
+        if not manager.contact_changes_idle(ref):
+            return
+        self._auto_queue.popleft()
+        try:
+            ident,events=manager.change_contact(ref,"add",peer)
+        except (PermissionError,ValueError,ProtocolError,OSError):
+            self._append("binding_add_unknown" if manager.active is None else "binding_add_rejected",ref,(peer,))
+            if manager.active is None:
+                self._publish(manager.last_events)
+            return
+        self._auto_pending=(ref,peer,ident,contact,revision,auto_telegram)
+        self._publish(events)
+
+    def _finish_auto_add(self,event):
+        pending=self._auto_pending
+        if pending is None or len(event.data)<3:
+            return
+        ref,peer,ident,contact,revision,auto_telegram=pending
+        if event.connection!=ref or event.data[:3]!=(peer,"add",ident):
+            return
+        self._auto_pending=None
+        if event.kind!="contact_changed":
+            self._append("binding_add_unknown",ref,(peer,))
+            return
+        manager=self._manager
+        view=self._auto_view(ref,peer,contact,revision)
+        if (manager is None or manager.active!=ref or not manager.online or view is None or
+                not any(c.account==peer and c.in_contacts and c.in_allow_list and not c.blocked and not c.changing
+                        for c in manager.contacts(ref))):
+            self._append("binding_add_rejected",ref,(peer,))
+            return
+        actor=self._auto_actor(view,(ref.provider,ref.account,peer)) if auto_telegram else None
+        try:
+            self._outbox.activate_auto_contact(ref.provider,ref.account,peer,contact,revision,actor)
+        except PermissionError:
+            self._append("binding_add_rejected",ref,(peer,))
+            return
+        self._auto_known=True
+        self._reconcile_auto(manager)
+        if any(row[:3]==(ref.provider,ref.account,peer) for row in self._active_auto):
+            self._append("binding_chat_enabled",ref,(peer,"telegram" if actor else "msn"))
+        else:
+            self._append("binding_add_rejected",ref,(peer,))
+
+    def _handle_binding_message(self,event):
+        ref=event.connection
+        limited=event.kind=="binding_message"
+        peer,nickname,body=event.data[:3]
+        reserved,token=binding_token(body)
+        if not (limited or reserved):
+            return False
+        status="rejected"
+        if token is not None and self._identity_book is not None:
+            try:
+                identity=Identity.msn(ref.provider,ref.account,peer)
+                result=self._identity_book.redeem(identity,token,nickname,
+                       expected_offer=event.data[3] if limited else None)
+                status=result.status
+                if result.auto_add:
+                    self._queue_auto_add(ref,peer,result.contact,result.auto_telegram)
+            except BindingDenied:
+                pass
+        self._append("binding_"+status,ref,(peer,))
+        return True
 
     def _publish(self, events):
         for event in events:
             display_name=display_source=None
+            if event.kind in ("message","binding_message") and self._handle_binding_message(event):
+                continue
             if event.kind == "message":
-                peer, nickname, body = event.data
-                reserved, token = binding_token(body)
-                if reserved:
-                    # Only a message already accepted by the authorized
-                    # MSNP switchboard reaches here. Never expose proof tokens
-                    # to ordinary event history or bridge forwarding.
-                    status = "rejected"
-                    if token is not None and self._identity_book is not None:
-                        ref = event.connection
-                        try:
-                            result = self._identity_book.redeem(
-                                Identity.msn(ref.provider,ref.account,peer),token,nickname)
-                            status = result.status
-                        except BindingDenied:
-                            pass
-                    self._append("binding_"+status,event.connection,(peer,))
-                    continue
+                peer,nickname,body=event.data
                 # Snapshot the displayed name at reception so old events
                 # cannot be attributed to a later re-association of the peer.
                 nickname=usable_name(nickname)
@@ -197,12 +339,21 @@ class ClientRuntime:
                 self._outbox.record_event(event)
                 if event.kind in ("contact_pending","contact_changed") and event.data[1] in ("remove","block"):
                     ref=event.connection
-                    self._outbox.revoke_destination(ref.provider,ref.account,event.data[0])
+                    self._cancel_binding_route(ref,event.data[0])
                 if event.kind == "message":
                     ref = event.connection
                     grants = self._outbox.telegram_receive_grants(ref.provider,ref.account,event.data[0])
             self._append(event.kind,event.connection,event.data,event.delivery,telegram_grants=grants,
                          display_name=display_name,display_source=display_source)
+            if event.kind in ("contact_changed","contact_rejected","contact_unknown"):
+                self._finish_auto_add(event)
+            if event.kind=="disconnected":
+                ref=event.connection
+                self._active_auto=()
+                self._auto_queue=deque(x for x in self._auto_queue if x[0]!=ref)
+                if self._auto_pending is not None and self._auto_pending[0]==ref:
+                    self._append("binding_add_unknown",ref,(self._auto_pending[1],))
+                    self._auto_pending=None
 
     def _state(self, state, connection=None, provider=None, error=None):
         with self._lock:
@@ -337,6 +488,9 @@ class ClientRuntime:
     def telegram_grant_view(self, actor, provider, account, peer):
         return self._outbox_submit("telegram_grant_view",actor_id(actor),*self._route(provider,account,peer))
 
+    def automatic_bindings(self):
+        return self._outbox_submit("automatic_bindings")
+
     def email_snapshot(self):
         return self._outbox_submit("email_snapshot")
 
@@ -447,8 +601,12 @@ class ClientRuntime:
         if name == "connect" and previous is None:
             self._state("connecting", provider=args[0])
         try:
+            if manager.active is not None:
+                self._reconcile_auto(manager)
             if name == "connect":
                 result = manager.connect(args[0], password=args[1], allow_legacy_tcp=True)
+                if self._identity_book is not None:
+                    manager.set_binding_offer(result,lambda peer:self._identity_book.pending_msn_offer(result.provider,result.account,peer))
                 self._append("connected", result)
             elif name == "send_text":
                 ref,peer,body=args
@@ -460,11 +618,22 @@ class ClientRuntime:
                 self._publish(events)
             elif name=="change_contact":
                 ref,action,peer=args
+                if action in ("remove","block") and ref==manager.active:
+                    self._cancel_binding_route(ref,peer)
+                    self._reconcile_auto(manager)
                 result,events=manager.change_contact(ref,action,peer)
                 self._publish(events)
             elif name in ("disconnect", "set_allowed_peers"):
+                if name=="set_allowed_peers" and args[0]==manager.active and self._outbox is not None:
+                    ref,peers=args
+                    for p,a,peer,*_ in self._outbox.auto_contacts():
+                        if (p,a)==(ref.provider,ref.account) and peer not in peers:
+                            self._cancel_binding_route(ref,peer)
+                    self._reconcile_auto(manager)
                 self._publish(getattr(manager, name)(*args))
                 result = None
+            elif name=="automatic_bindings":
+                result=tuple((row[5],*row[:3]) for row in self._active_auto if row[5] is not None)
             elif name in ("contacts", "open_chat", "chat_state"):
                 result = getattr(manager, name)(*args)
             elif name in ("grant", "granted", "revoke", "enqueue", "status", "list_jobs", "pending_jobs", "cancel",
@@ -495,7 +664,11 @@ class ClientRuntime:
         if ref is None:
             return True
         try:
+            self._reconcile_auto(manager)
             self._publish(manager.poll(ref, timeout=0.05))
+            if manager.active==ref:
+                self._reconcile_auto(manager)
+                self._pump_auto_add(manager)
             # Preserve the prior failure code until a successful explicit
             # operation changes it; background polls should not erase it.
             self._sync(manager, self.snapshot().error)
@@ -523,6 +696,10 @@ class ClientRuntime:
                     for cfg in (self._primary,self._backup) if cfg is not None
                     for peer in cfg.allowed_peers)
             manager = self._factory(self._primary, self._backup)
+            self._manager=manager
+            if self._outbox is not None:
+                self._auto_known=bool(self._outbox.auto_contacts())
+                self._reconcile_auto(manager)
             self._sync(manager)
             while not self._stop.is_set():
                 try:

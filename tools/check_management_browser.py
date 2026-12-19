@@ -101,6 +101,26 @@ def check(chromium,screenshot=None):
                         # Actual browser controls, authenticated loopback API
                         # and owner runtime; only the external MSN transport is fake.
                         new_peer="browser-fixture@example.invalid"
+                        page.get_by_role("button",name="刷新身份").click()
+                        page.locator("#identity-source").select_option("")
+                        page.locator("#identity-platform").select_option("telegram")
+                        page.locator("#identity-platform").select_option("msn")
+                        expect(page.locator("#identity-auto")).to_be_checked()
+                        page.locator("#identity-subject").fill(new_peer)
+                        page.get_by_role("button",name="签发绑定码").click()
+                        expect(page.locator("#identity-instructions")).to_contain_text("服务端确认好友添加")
+                        auto_code=page.locator("#identity-code").input_value()
+                        auto_dest=(DEST[0],DEST[1],new_peer)
+                        digest=host.identities.pending_msn_offer(*auto_dest)
+                        assert digest
+                        clients[-1].events=[("binding_message",new_peer,"New friend",auto_code,digest)]
+                        auto_row=page.locator(".contact").filter(has_text=new_peer)
+                        expect(auto_row.get_by_role("button",name="选择",exact=True)).to_be_enabled(timeout=10000)
+                        expect(page.locator("#events")).to_contain_text("binding_chat_enabled",timeout=10000)
+                        expect(page.locator("#events")).not_to_contain_text(auto_code)
+                        page.once("dialog",lambda dialog:dialog.accept())
+                        auto_row.get_by_role("button",name="删除",exact=True).click()
+                        expect(auto_row).to_have_count(0,timeout=10000)
                         page.locator("#new-contact").fill(new_peer)
                         page.get_by_role("button",name="添加",exact=True).first.click()
                         row=page.locator(".contact").filter(has_text=new_peer)
@@ -135,7 +155,7 @@ def check(chromium,screenshot=None):
                         browser.close()
             finally:
                 web.close()
-    print("Management Chromium desktop/mobile, login, add/remove/block/unblock contact, chat, send/ACK, grant, identity enrollment/two-sided proof/rename and lock checks passed.")
+    print("Management Chromium desktop/mobile, login, add/remove/block/unblock contact, chat, send/ACK, grant, identity enrollment/two-sided proof/rename, automatic contact and lock checks passed.")
 
 
 if __name__=="__main__":

@@ -3,3 +3,5 @@
 
 .contact{flex-wrap:wrap}.contact-actions{display:flex;flex-wrap:wrap;gap:6px;max-width:100%}.contact-actions button{font-size:13px;padding:6px 9px}#contact-form{margin-bottom:10px}
 #identity-form{margin:14px 0}#identity-result{margin:14px 0;display:grid;gap:7px}#identity-code{width:100%}#identities{max-height:260px;overflow:auto}
+
+#identity-auto-row[hidden]{display:none!important}

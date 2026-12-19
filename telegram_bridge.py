@@ -113,6 +113,7 @@ class TelegramBridge:
         bindings = tuple(bindings)
         if len(bindings) > 100 or any(not isinstance(x, Binding) or x.user_id == self.bot_id for x in bindings):
             raise ValueError("Invalid binding list")
+        self._static_bindings=bindings
         self.by_user = {b.user_id:b for b in bindings}
         self.by_route = {b.destination:b for b in bindings}
         if len(self.by_user) != len(bindings) or len(self.by_route) != len(bindings):
@@ -121,6 +122,26 @@ class TelegramBridge:
         self.started = False
         self.cursor = 0
         self._open_at = {}
+
+    def _refresh_dynamic(self):
+        if self.identity_book is None:
+            return
+        bindings=list(self._static_bindings)
+        users={b.user_id for b in bindings}
+        routes={b.destination for b in bindings}
+        for actor,provider,account,peer in self.runtime.automatic_bindings().result():
+            prefix=f"telegram:{self.bot_id}."
+            if not actor.startswith(prefix):
+                continue
+            user=int(actor[len(prefix):])
+            dest=provider,account,peer
+            if user in users or dest in routes:
+                continue
+            bindings.append(Binding(user,*dest,receive=True))
+            users.add(user);routes.add(dest)
+        self.by_user={b.user_id:b for b in bindings}
+        self.by_route={b.destination:b for b in bindings}
+        self._open_at={d:t for d,t in self._open_at.items() if d in routes}
 
     def start(self):
         if self.started:
@@ -137,6 +158,7 @@ class TelegramBridge:
         except EventGap as gap:
             self.cursor = gap.latest
         self.started = True
+        self._refresh_dynamic()
         return self
 
     def _require(self):
@@ -186,6 +208,7 @@ class TelegramBridge:
         self._require()
         offset = self.ledger.offset()
         updates = self.bot.get_updates(offset)
+        self._refresh_dynamic()
         accepted = 0
         for update in updates:
             if stop is not None and stop.is_set():
@@ -197,6 +220,8 @@ class TelegramBridge:
             # Binding commands are private control data, never forwarded
             # into MSN, even if a challenge is invalid or support disabled.
             reserved,binding_status = (self._identity_message(update,msg) if msg and msg[0]!=self.bot_id else (False,None))
+            if msg and not reserved and msg[0] not in self.by_user:
+                self._refresh_dynamic()
             binding = self.by_user.get(msg[0]) if msg and not reserved else None
             if binding is not None and binding.user_id != self.bot_id:
                 try:
@@ -223,6 +248,7 @@ class TelegramBridge:
 
     def dispatch_pending(self,stop=None):
         self._require()
+        self._refresh_dynamic()
         snap = self.runtime.snapshot()
         if snap.state != "online" or snap.connection is None:
             return 0
@@ -270,6 +296,7 @@ class TelegramBridge:
     def forward_messages(self,stop=None):
         self._require()
         # EventGap is deliberate: stop, not silent message loss/replay.
+        self._refresh_dynamic()
         batch = self.runtime.events(self.cursor,limit=100)
         count = 0
         for record in batch.records:
@@ -279,6 +306,9 @@ class TelegramBridge:
                 ref = record.connection
                 peer, _, body = record.data
                 b = self.by_route.get((ref.provider,ref.account,peer))
+                if b is None and record.telegram_grants:
+                    self._refresh_dynamic()
+                    b=self.by_route.get((ref.provider,ref.account,peer))
                 if (b is not None and b.receive and valid_message(body)
                         and self.runtime.snapshot().connection == ref):
                     actor = b.actor(self.bot_id)

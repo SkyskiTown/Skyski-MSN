@@ -76,6 +76,7 @@ class ConnectionManager:
         self._active = None
         self._client = None
         self._pending = {}
+        self._auto_peers = frozenset()
         self.last_events = []
 
     @property
@@ -150,6 +151,7 @@ class ConnectionManager:
         events.append(Event(ref, "disconnected"))
         self._client = None
         self._active = None
+        self._auto_peers = frozenset()
         self.last_events = events
         return events
 
@@ -164,6 +166,26 @@ class ConnectionManager:
 
     def contacts(self, ref):
         return self._require(ref).contacts()
+
+    def set_binding_offer(self,ref,lookup):
+        client=self._require(ref)
+        # Optional capability on transport fixtures/legacy diagnostic clients.
+        if hasattr(client,"set_binding_offer"):
+            client.set_binding_offer(lookup)
+
+    def contact_changes_idle(self,ref):
+        client=self._require(ref)
+        return client.contact_changes_idle()
+
+    def set_automatic_peers(self,ref,peers):
+        client=self._require(ref)
+        peers=frozenset(address(peer) for peer in peers)-{ref.account}
+        if peers==self._auto_peers:
+            return []
+        static=self._accounts[ref.provider].allowed_peers
+        events=self._events(ref,client.set_allowed_peers(static|peers))
+        self._auto_peers=peers
+        return events
 
     def change_contact(self,ref,action,peer):
         client=self._require(ref)
@@ -216,7 +238,7 @@ class ConnectionManager:
     def set_allowed_peers(self, ref, peers):
         client = self._require(ref)
         config = replace(self._accounts[ref.provider], allowed_peers=frozenset(peers))
-        events = self._events(ref, client.set_allowed_peers(config.allowed_peers))
+        events = self._events(ref, client.set_allowed_peers(config.allowed_peers|self._auto_peers))
         # Revocations remain effective on subsequent explicit reconnects.
         self._accounts[ref.provider] = config
         return events

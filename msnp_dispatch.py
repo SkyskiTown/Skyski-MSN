@@ -11,9 +11,10 @@ class Invitation:
     destination: str
     ticket: str=field(repr=False)
     session_id: str|None=None
+    binding_offer: str|None=field(default=None,repr=False)
 
 class Dispatch:
-    def __init__(self, platform, roster, switchboards, allowed):
+    def __init__(self, platform, roster, switchboards, allowed, binding_offer=None):
         if platform not in ("selfhost","crosstalk") or not isinstance(switchboards,ServerProfile):
             raise ValueError("Invalid MSN provider")
         if switchboards.name!=platform:
@@ -22,6 +23,7 @@ class Dispatch:
         self.roster=roster
         self.switchboards=switchboards
         self.allowed=allowed
+        self._binding_offer=binding_offer or (lambda peer:None)
         self.pending=None
         self.pending_revoked=False
 
@@ -34,6 +36,13 @@ class Dispatch:
         c=self.roster.contacts.get(peer)
         return (self.roster.state=="online" and not self.roster.changing(peer)
                 and c is not None and c.eligible and self.allowed(peer))
+
+    def binding_offer(self,peer):
+        c=self.roster.contacts.get(peer)
+        if (self.roster.state!="online" or self.roster.changing(peer) or
+                (c is not None and c.lists & 4) or self.eligible(peer)):
+            return None
+        return self._binding_offer(peer)
 
     def request(self,peer):
         peer=address(peer)
@@ -56,10 +65,14 @@ class Dispatch:
             if len(a)!=6 or a[2]!="CKI" or not re.fullmatch(r"[0-9]{1,20}",a[0]):
                 raise ProtocolError("Invalid invitation")
             peer=address(a[4])
+            offer=None
             if not self.eligible(peer):
-                return [("ignored",)]
+                offer=self.binding_offer(peer)
+                if offer is None:
+                    return [("ignored",)]
             self.switchboards.destination(a[1])
-            return [("incoming",Invitation(peer,a[1],self.ticket(a[3]),a[0]))]
+            return [("binding_incoming" if offer is not None else "incoming",
+                     Invitation(peer,a[1],self.ticket(a[3]),a[0],offer))]
         if frame.command=="XFR":
             if len(a)!=5 or a[1]!="SB" or a[3]!="CKI" or self.pending is None or a[0]!=self.pending[0]:
                 raise ProtocolError("Unexpected switchboard redirect")

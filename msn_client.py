@@ -4,7 +4,8 @@ Reference-based compatibility only. Actual service deployments have not been
 tested. Use only with permission and informed consent to legacy plaintext TCP.
 The caller owns polling and must not share an instance between threads.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from collections import OrderedDict
 import select
 import socket
 import time
@@ -35,6 +36,7 @@ class ContactView:
     in_contacts: bool = True
     blocked: bool = False
     changing: bool = False
+    in_allow_list: bool = False
 
 
 @dataclass
@@ -42,6 +44,7 @@ class _Chat:
     connection: WireConnection
     session: Switchboard
     deadline: float | None
+    binding_offer: str | None = field(default=None,repr=False)
 
 
 class MsnClient:
@@ -76,6 +79,8 @@ class MsnClient:
         self.roster = Roster()
         self.dispatch = None
         self.sessions = {}
+        self._binding_offer = lambda peer:None
+        self._binding_attempts = OrderedDict()
         self._request_deadline = None
         self._sync_deadline = None
         self._mutation_deadline = None
@@ -116,7 +121,8 @@ class MsnClient:
                                    self._ticket, allow_legacy_tcp=True,
                                    redirect_profile=ns, timeout=self.timeout,
                                    version=self.version, connect=connect)
-            self.dispatch = Dispatch(service.provider, self.roster, sb, self._allowed.__contains__)
+            self.dispatch = Dispatch(service.provider, self.roster, sb, self._allowed.__contains__,
+                                     lambda peer:self._binding_offer(peer) if peer!=self.account else None)
             self.ns.send(self.roster.start())
             self._sync_deadline = time.monotonic() + 60
         except BaseException:
@@ -138,8 +144,32 @@ class MsnClient:
         return tuple(ContactView(c.account, c.nickname, c.presence,
                                  c.account in self._allowed,
                                  self.dispatch.eligible(c.account),bool(c.lists & 1),
-                                 bool(c.lists & 4),self.roster.changing(c.account))
+                                 bool(c.lists & 4),self.roster.changing(c.account),bool(c.lists & 2))
                      for c in sorted(self.roster.contacts.values(), key=lambda c: c.account))
+
+    def set_binding_offer(self,lookup):
+        if not callable(lookup):
+            raise ValueError("Binding lookup required")
+        self._binding_offer=lookup
+
+    def contact_changes_idle(self):
+        return self.online and self.roster.mutation is None
+
+    def _accept_binding_invitation(self, invitation):
+        offer=invitation.binding_offer
+        if offer is None:
+            return True
+        if sum(c.binding_offer is not None for c in self.sessions.values())>=4:
+            return False
+        now=time.monotonic()
+        count,last=self._binding_attempts.get(offer,(0,-1000))
+        if count>=3 or now-last<5:
+            return False
+        self._binding_attempts[offer]=(count+1,now)
+        self._binding_attempts.move_to_end(offer)
+        while len(self._binding_attempts)>1024:
+            self._binding_attempts.popitem(last=False)
+        return True
 
     def change_contact(self,action,peer):
         peer=address(peer)
@@ -170,7 +200,7 @@ class MsnClient:
         self._allowed.update(allowed)
         events = []
         for peer in tuple(self.sessions):
-            if peer not in allowed:
+            if peer not in allowed or self.sessions[peer].binding_offer is not None:
                 events.extend(self._drop(peer))
         return events
 
@@ -195,7 +225,7 @@ class MsnClient:
             return "unavailable"
         chat = self.sessions.get(peer)
         if chat is not None:
-            if chat.connection.closed:
+            if chat.connection.closed or chat.binding_offer is not None:
                 return "unavailable"
             if not chat.session.ready:
                 return "opening"
@@ -211,7 +241,7 @@ class MsnClient:
         if not self.online or not self.dispatch.eligible(peer):
             return False
         chat = self.sessions.get(peer)
-        return chat is not None and chat.session.ready and not chat.session.pending and not chat.connection.closed
+        return chat is not None and chat.binding_offer is None and chat.session.ready and not chat.session.pending and not chat.connection.closed
 
     def send_text(self, peer, text):
         """Enqueue one text message; poll for ACK. Never automatically resend."""
@@ -220,6 +250,8 @@ class MsnClient:
             raise PermissionError("Peer not authorized or session unavailable")
         DEFAULT_POLICY.check(text)
         chat = self.sessions[peer]
+        if chat.binding_offer is not None:
+            raise PermissionError("Verification-only chat")
         ident, packet = chat.session.send(text)
         try:
             chat.connection.send(packet)
@@ -240,7 +272,10 @@ class MsnClient:
         if chat is None:
             return []
         chat.connection.close()
-        return [(event[0], peer, *event[1:]) for event in chat.session.disconnected()]
+        raw=chat.session.disconnected()
+        if chat.binding_offer is not None:
+            return []  # No ordinary chat/ready/closed events for proof sockets.
+        return [(event[0], peer, *event[1:]) for event in raw]
 
     def _notification(self, frame):
         events = []
@@ -259,12 +294,12 @@ class MsnClient:
                 self._next_ping = time.monotonic() + max(5, min(event[1], 60))
             elif kind == "resync_required":
                 raise ProtocolError("Roster invalidated; explicit reconnect required")
-            elif kind in ("incoming", "outgoing"):
+            elif kind in ("incoming", "outgoing","binding_incoming"):
                 invitation = event[1]
                 if kind == "outgoing":
                     self._request_deadline = None
                 peer = invitation.peer
-                if peer in self.sessions or len(self.sessions) >= 16:
+                if peer in self.sessions or len(self.sessions) >= 16 or not self._accept_binding_invitation(invitation):
                     if kind == "outgoing":
                         events.append(("unavailable", peer))
                     continue
@@ -274,11 +309,13 @@ class MsnClient:
                                          allow_legacy_tcp=True, timeout=self.timeout)
                     session = Switchboard(self.account, peer)
                     conn.send(session.start(invitation.ticket, invitation.session_id))
-                    self.sessions[peer] = _Chat(conn, session, time.monotonic() + 30)
+                    self.sessions[peer] = _Chat(conn, session, time.monotonic() + (15 if invitation.binding_offer else 30),
+                                                invitation.binding_offer)
                 except (OSError, ProtocolError):
                     if conn is not None:
                         conn.close()
-                    events.append(("unavailable", peer))
+                    if invitation.binding_offer is None:
+                        events.append(("unavailable", peer))
             elif kind in ("cancelled", "rejected"):
                 self._request_deadline = None
                 events.append(event)
@@ -294,9 +331,22 @@ class MsnClient:
         return events
 
     def _session(self, peer, frame):
+        chat = self.sessions[peer]
+        if chat.binding_offer is not None:
+            if (self.dispatch.binding_offer(peer)!=chat.binding_offer or
+                    (chat.deadline is not None and time.monotonic()>=chat.deadline)):
+                return self._drop(peer)
+            for event in chat.session.handle(frame):
+                if event[0]=="message":
+                    # Only one private text is submitted to the owner proof
+                    # handler. No other traffic, reply or promotion of socket.
+                    self._drop(peer)
+                    return [("binding_message",*event[1:],chat.binding_offer)]
+                if event[0]=="closed":
+                    return self._drop(peer)
+            return []
         if not self.dispatch.eligible(peer):
             return self._drop(peer)
-        chat = self.sessions[peer]
         events = []
         for event in chat.session.handle(frame):
             kind = event[0]
@@ -335,7 +385,9 @@ class MsnClient:
                 if deadline is not None and now >= deadline:
                     raise ProtocolError("Notification operation timed out")
             for peer, chat in tuple(self.sessions.items()):
-                if not self.dispatch.eligible(peer) or (chat.deadline is not None and now >= chat.deadline):
+                allowed=(self.dispatch.binding_offer(peer)==chat.binding_offer
+                         if chat.binding_offer is not None else self.dispatch.eligible(peer))
+                if not allowed or (chat.deadline is not None and now >= chat.deadline):
                     events.extend(self._drop(peer))
             if self.online and self._ping_deadline is None and now >= self._next_ping:
                 self.ns.send(self.roster.ping())

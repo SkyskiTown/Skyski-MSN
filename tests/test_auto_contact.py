@@ -1,0 +1,266 @@
+"""Real MSNP socket streams and durable authorization, no public network."""
+import socket
+import tempfile
+import unittest
+from pathlib import Path
+
+from client_runtime import ClientRuntime, RuntimeOperationError
+from connection_manager import ConnectionManager
+from identity_book import Identity, IdentityBook, BindingDenied
+from msn_client import MsnClient
+from msnp_transport import WireConnection
+from msnp_wire import text_payload
+from outbox import DurableOutbox
+from telegram_bot import TelegramBot
+from telegram_bridge import TelegramBridge
+from test_client_runtime import ACCOUNT, configs, wait_for
+from test_telegram_bridge import ACTOR, Api, BOT, TOKEN, USER, update
+
+PEER = "stranger@example.invalid"
+DEST = ("crosstalk", ACCOUNT, PEER)
+MSN = Identity.msn(*DEST)
+TG = Identity.telegram(BOT, USER)
+
+
+class AutoContactWire(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        self.book = IdentityBook(self.path / "identity.sqlite")
+        self.addCleanup(self.book.close)
+        self.pairs = {port: socket.socketpair() for port in range(1863, 1869)}
+        self.opened = []
+        self.sb_ports=iter((1865,1868,1867))
+        self.sb_first=1866
+
+        for c, s in self.pairs.values():
+            s.settimeout(5)
+            self.addCleanup(c.close)
+            self.addCleanup(s.close)
+
+        def connect(profile, destination, **kwargs):
+            host, port = profile.destination(destination)
+            self.assertEqual(host, "8.8.4.4")
+            if port==1865:
+                port=self.sb_first if not any(x>=1865 for x in self.opened) else next(self.sb_ports)
+            self.opened.append(port)
+            return WireConnection(self.pairs[port][0], timeout=2)
+
+        def factory(profile, account, **kwargs):
+            return MsnClient(profile, account, **kwargs,
+                             _resolve_host=lambda host: ["8.8.4.4"],
+                             _connect=connect,
+                             _https_request=lambda *a: (200, ["Passport1.4da-status=success,from-PP='fixture-token'"]))
+
+        def manager(p,b):
+            return ConnectionManager(p,b,_client_factory=factory)
+
+        self.r = ClientRuntime(*configs(), _manager_factory=manager, outbox_path=self.path/"outbox.sqlite")
+        self.r.attach_identity_book(self.book, telegram_bot_id=BOT)
+        self.r.start()
+        self.addCleanup(self.r.shutdown)
+        cvr = b"VER 1 MSNP9\r\nCVR 2 0.1.0 0.1.0 1.0.0000 https://example.invalid/a https://example.invalid/b\r\n"
+        self.feed(1863, cvr+b"XFR 3 NS 8.8.4.4:1864 0 8.8.4.4:1863\r\n")
+        self.feed(1864, cvr+f"USR 3 TWN S ct=1,rver=1,wp=FS_40SEC_0_COMPACT,lc=1,id=1\r\nUSR 4 OK {ACCOUNT} Bot 1 0\r\n".encode())
+        self.ref = self.r.connect("crosstalk", password="fixture-password", allow_legacy_tcp=True).result(5)
+        login = f"VER 1 MSNP9 CVR0\r\nCVR 2 0x0409 win 10.0 i386 SkyskiMSN 0.1.0 SkyskiMSN {ACCOUNT}\r\nUSR 3 TWN I {ACCOUNT}\r\n".encode()
+        self.expect(1863, login)
+        self.expect(1864, login+b"USR 4 TWN S fixture-token\r\nSYN 5 0\r\n")
+        self.feed(1864,b"SYN 5 1 0 0\r\nCHG 6 NLN 0\r\n")
+        self.expect(1864,b"CHG 6 NLN 0\r\n")
+        wait_for(lambda:self.r.snapshot().state=="online")
+        self.api = Api()
+        self.bridge = TelegramBridge(self.r, TelegramBot(TOKEN,BOT,_request=self.api),
+                                     self.path/"tg.sqlite", (), identity_book=self.book).start()
+        self.addCleanup(self.bridge.close)
+        self.book.register(TG,"TG Fixture")
+        self.update_id = 0
+
+    def feed(self, port, data):
+        self.pairs[port][1].sendall(data)
+
+    def expect(self, port, data):
+        server=self.pairs[port][1]
+        received=b""
+        while len(received)<len(data):
+            part=server.recv(len(data)-len(received))
+            self.assertTrue(part,received)
+            received+=part
+        self.assertEqual(received,data)
+
+    def events(self,kind):
+        return [e for e in self.r.events().records if e.kind==kind]
+
+    def prepare(self):
+        c=self.book.find(TG)
+        return self.book.prepare(MSN, contact_id=c.id,revision=c.revision,source_platform="telegram",auto_add=True)
+
+    def tg(self, body):
+        self.update_id+=1
+        self.api.updates=[update(self.update_id,body,**{"from":{"id":USER,"is_bot":False,"first_name":"TG Fixture"}})]
+        return self.bridge.poll_updates()
+
+    def rng(self, port, peer=PEER):
+        self.feed(1864,f"RNG 123 8.8.4.4:1865 CKI fixture-rng {peer} Nick\r\n".encode())
+
+    def barrier(self, version):
+        # NS stream ordering: a subsequent RL event proves that the
+        # previous invitation was processed, without an arbitrary sleep.
+        marker=f"marker{version}@example.invalid"
+        self.feed(1864,f"ADD 0 RL {version} {marker} Marker\r\n".encode())
+        wait_for(lambda:any(e.data==(marker,) for e in self.events("contact_request")))
+
+    def chat(self,port):
+        self.rng(port)
+        self.expect(port, f"ANS 1 {ACCOUNT} fixture-rng 123\r\n".encode())
+        self.feed(port,f"IRO 1 1 1 {PEER} Nick\r\nANS 1 OK\r\n".encode())
+
+    def message(self,port,body):
+        payload=text_payload(body)
+        self.feed(port,f"MSG {PEER} Nick {len(payload)}\r\n".encode()+payload)
+
+    def denied(self):
+        self.assertFalse(self.r.actor_granted(ACTOR,*DEST).result(5))
+        self.assertEqual(self.r.automatic_bindings().result(5),())
+        with self.assertRaises(RuntimeOperationError) as err:
+            self.r.send_text(self.ref,PEER,"ordinary").result(5)
+        self.assertEqual(err.exception.code,"not_allowed")
+
+    def activate(self):
+        token=self.prepare()
+        self.assertEqual(self.tg("绑定 "+token),0)
+        self.chat(1865)
+        self.message(1865,"绑定 "+token)
+        self.expect(1864,f"ADD 7 FL {PEER} stranger%40example.invalid\r\n".encode())
+        self.denied()
+        self.feed(1864,f"ADD 7 FL 10 {PEER} Nick\r\n".encode())
+        self.expect(1864,f"ADD 8 AL {PEER} Nick\r\n".encode())
+        self.denied()
+        self.feed(1864,f"ADD 8 AL 11 {PEER} Nick\r\n".encode())
+        wait_for(lambda:self.events("binding_chat_enabled"))
+        self.assertEqual(self.r.automatic_bindings().result(5),((ACTOR,*DEST),))
+        return token
+
+    def test_proof_gate_dual_ack_chat_bridge_policy_and_revocation(self):
+        token=self.prepare()
+        self.rng(1867)
+        self.barrier(2)
+        self.assertEqual(self.opened,[1863,1864])
+        self.assertEqual(self.tg("绑定 "+token),0)
+        self.rng(1867,"other@example.invalid")
+        self.barrier(3)
+        self.assertEqual(self.opened,[1863,1864])
+        self.chat(1866)
+        self.message(1866,"ordinary stranger message")
+        wait_for(lambda:self.events("binding_rejected"))
+        self.assertFalse(self.events("message"))
+        self.assertFalse(self.events("ready"))
+        self.denied()
+        # Explicit fresh owner issuance resets the challenge, not the chat.
+        token=self.activate()
+        self.assertNotIn(token,repr(self.r.events().records))
+        self.assertEqual(self.book.find(MSN).display_name,"TG Fixture")
+        with self.assertRaises(BindingDenied):
+            self.book.redeem(MSN,token)
+        self.chat(1868)
+        wait_for(lambda:self.events("ready"))
+        self.assertEqual(self.tg("I will kill you"),0)
+        self.assertEqual(self.tg("hello from Telegram"),1)
+        self.assertEqual(self.bridge.dispatch_pending(),1)
+        payload=text_payload("hello from Telegram")
+        self.expect(1868,f"MSG 2 A {len(payload)}\r\n".encode()+payload)
+        self.feed(1868,b"ACK 2\r\n")
+        self.message(1868,"hello from MSN")
+        wait_for(lambda:self.events("message"))
+        self.assertEqual(self.bridge.forward_messages(),1)
+        self.assertEqual(self.api.calls[-1],("sendMessage",{"chat_id":USER,"text":"hello from MSN"}))
+        self.r.change_contact(self.ref,"block",PEER).result(5)
+        self.expect(1864,f"REM 9 AL {PEER}\r\n".encode())
+        self.denied()
+        self.feed(1864,f"REM 9 AL 12 {PEER}\r\n".encode())
+        self.expect(1864,f"ADD 10 BL {PEER} Nick\r\n".encode())
+        self.feed(1864,f"ADD 10 BL 13 {PEER} Nick\r\n".encode())
+        wait_for(lambda:any(c.account==PEER and c.blocked for c in self.r.contacts(self.ref).result(5)))
+        token=self.book.prepare(MSN,auto_add=True)
+        self.rng(1867)
+        self.barrier(14)
+        self.assertEqual(self.opened,[1863,1864,1866,1865,1868])
+        self.denied()
+
+    def test_partial_ack_failure_never_grants(self):
+        self.sb_first=1865
+        token=self.prepare()
+        self.tg("绑定 "+token)
+        self.chat(1865)
+        self.message(1865,"绑定 "+token)
+        self.expect(1864,f"ADD 7 FL {PEER} stranger%40example.invalid\r\n".encode())
+        self.feed(1864,f"ADD 7 FL 2 {PEER} Nick\r\n".encode())
+        self.expect(1864,f"ADD 8 AL {PEER} Nick\r\n".encode())
+        self.feed(1864,b"ADD 8 AL 3 wrong@example.invalid Wrong\r\n")
+        wait_for(lambda:self.r.snapshot().state=="offline")
+        self.assertFalse(self.r.actor_granted(ACTOR,*DEST).result(5))
+        self.assertFalse(self.events("binding_chat_enabled"))
+        self.assertTrue(self.events("binding_add_unknown"))
+        self.r.shutdown()
+        store=DurableOutbox(self.path/"outbox.sqlite")
+        try:self.assertEqual(store.auto_contacts(),())
+        finally:store.close()
+
+
+class AutoContactStore(unittest.TestCase):
+    def test_durable_epoch_and_revocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"store.sqlite"
+            store=DurableOutbox(path)
+            store.activate_auto_contact(*DEST,"a"*32,2,ACTOR)
+            store.close()
+            store=DurableOutbox(path)
+            try:
+                self.assertEqual(store.auto_contacts(),((*DEST,"a"*32,2,ACTOR),))
+                self.assertTrue(store.granted(ACTOR,*DEST))
+                store.configure_telegram_bindings(())
+                self.assertTrue(store.granted(ACTOR,*DEST))
+                store.revoke(ACTOR,*DEST)
+                self.assertFalse(store.granted(ACTOR,*DEST))
+                self.assertEqual(store.auto_contacts(),((*DEST,"a"*32,2,None),))
+                store.revoke_destination(*DEST)
+                self.assertFalse(store.auto_contacts())
+            finally:store.close()
+
+    def test_source_confirmation_expiry_reverification_and_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now=[1000]
+            book=IdentityBook(Path(tmp)/"id.sqlite",_clock=lambda:now[0])
+            try:
+                c=book.register(TG,"TG")
+                token=book.prepare(MSN,contact_id=c.id,revision=c.revision,source_platform="telegram",auto_add=True)
+                self.assertIsNone(book.pending_msn_offer(*DEST))
+                book.redeem(TG,token)
+                digest=book.pending_msn_offer(*DEST)
+                self.assertIsNotNone(digest)
+                self.assertIsNone(book.pending_msn_offer("selfhost",ACCOUNT,PEER))
+                with self.assertRaises(BindingDenied):
+                    book.redeem(MSN,token,expected_offer="0"*64)
+                result=book.redeem(MSN,token,expected_offer=digest)
+                self.assertTrue(result.auto_telegram)
+                self.assertIsNone(book.pending_msn_offer(*DEST))
+                token=book.prepare(MSN,auto_add=True)
+                result=book.redeem(MSN,token)
+                self.assertTrue(result.auto_add)
+                self.assertFalse(result.auto_telegram)
+                token=book.prepare(MSN,auto_add=True)
+                now[0]+=100000
+                self.assertIsNone(book.pending_msn_offer(*DEST))
+                with self.assertRaises(BindingDenied):
+                    book.redeem(MSN,token)
+                token=book.prepare(MSN,auto_add=True)
+                book.cancel_msn_offers(*DEST)
+                self.assertIsNone(book.pending_msn_offer(*DEST))
+                with self.assertRaises(BindingDenied):
+                    book.redeem(MSN,token)
+            finally:book.close()
+
+
+if __name__=="__main__":
+    unittest.main()

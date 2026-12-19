@@ -98,7 +98,7 @@ class BridgeClient(Stub):
     def __init__(self,*a,**kw):
         super().__init__(*a,**kw)
         self.ready=False
-        self.roster_fixture={PEER:ContactView(PEER,"Nick","NLN",True,True)}
+        self.roster_fixture={PEER:ContactView(PEER,"Nick","NLN",True,True,in_allow_list=True)}
     def contacts(self):
         self.check()
         return tuple(replace(c,allowed=c.account in self.allowed,
@@ -111,18 +111,21 @@ class BridgeClient(Stub):
         c=self.roster_fixture.get(peer,ContactView(peer,peer,"FLN",False,False,False))
         ident=uuid4().hex
         if action=="add" and not c.blocked:
-            self.roster_fixture[peer]=replace(c,in_contacts=True)
+            self.roster_fixture[peer]=replace(c,in_contacts=True,in_allow_list=True)
         elif action=="block" and peer in self.roster_fixture:
-            self.roster_fixture[peer]=replace(c,blocked=True)
+            self.roster_fixture[peer]=replace(c,blocked=True,in_allow_list=False)
         elif action=="unblock" and c.blocked:
-            self.roster_fixture[peer]=replace(c,blocked=False)
+            self.roster_fixture[peer]=replace(c,blocked=False,in_allow_list=c.in_contacts)
         elif action=="remove":
-            if c.blocked:self.roster_fixture[peer]=replace(c,in_contacts=False)
+            if c.blocked:self.roster_fixture[peer]=replace(c,in_contacts=False,in_allow_list=False)
             else:self.roster_fixture.pop(peer,None)
         else:
             raise PermissionError()
         self.calls.append(("contact",action,peer))
         return ident,[("contact_pending",peer,action,ident),("contact_changed",peer,action,ident)]
+    def contact_changes_idle(self):
+        self.check()
+        return True
     def can_send(self,peer):
         c=self.roster_fixture.get(peer)
         return bool(c and c.in_contacts and not c.blocked and super().can_send(peer))
