@@ -374,17 +374,28 @@ class MsnClient:
             for sock in ready:
                 peer, conn = mapping[sock]
                 if peer is None:
-                    events.extend(self._notification(conn.receive()))
+                    frame=conn.receive_ready()
+                    if frame is not None:
+                        events.extend(self._notification(frame))
                 elif peer in self.sessions and self.sessions[peer].connection is conn:
                     try:
-                        events.extend(self._session(peer, conn.receive()))
+                        frame=conn.receive_ready()
+                        if frame is not None:
+                            events.extend(self._session(peer, frame))
                     except (OSError, ProtocolError):
                         events.extend(self._drop(peer))
             now = time.monotonic()
+            self.ns.check_read_deadline(now)
             for deadline in (self._sync_deadline, self._ping_deadline, self._request_deadline,self._mutation_deadline):
                 if deadline is not None and now >= deadline:
                     raise ProtocolError("Notification operation timed out")
             for peer, chat in tuple(self.sessions.items()):
+                chat.session.expire_messages()
+                try:
+                    chat.connection.check_read_deadline(now)
+                except ProtocolError:
+                    events.extend(self._drop(peer))
+                    continue
                 allowed=(self.dispatch.binding_offer(peer)==chat.binding_offer
                          if chat.binding_offer is not None else self.dispatch.eligible(peer))
                 if not allowed or (chat.deadline is not None and now >= chat.deadline):

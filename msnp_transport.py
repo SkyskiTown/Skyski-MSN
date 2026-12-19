@@ -18,6 +18,7 @@ class WireConnection:
         self.decoder=Decoder()
         self.frames=deque()
         self.closed=False
+        self._partial_deadline=None
 
     @classmethod
     def connect(cls,profile,address,*,allow_legacy_tcp=False,timeout=15,connector=socket.create_connection):
@@ -42,23 +43,75 @@ class WireConnection:
             self.close()
             raise ProtocolError("Socket send failed") from None
 
+    def _feed(self,chunk,now):
+        if not chunk:
+            self.decoder.finish()
+            raise ProtocolError("Connection ended")
+        frames=self.decoder.feed(chunk)
+        self.frames.extend(frames)
+        if self.decoder.header is not None or self.decoder.buffer:
+            # The first incomplete frame gets a fixed deadline. A completed
+            # frame followed by a new fragment starts a new deadline, but
+            # trickling bytes within the same frame does not extend it.
+            if self._partial_deadline is None or frames:
+                self._partial_deadline=now+self.timeout
+        else:
+            self._partial_deadline=None
+
+    def check_read_deadline(self,now=None):
+        if self.closed:
+            raise ProtocolError("Connection closed")
+        if self._partial_deadline is not None:
+            now=time.monotonic() if now is None else now
+            if now>=self._partial_deadline:
+                self.close()
+                raise ProtocolError("Incomplete frame timed out")
+
+    def receive_ready(self):
+        """Read at most one available chunk; never wait for another fragment.
+
+        Used only by the single owner after select, or for buffered frames.
+        None means the frame is still incomplete/there is no readable data.
+        EOF, malformed data and expired fragments are distinct errors.
+        """
+        try:
+            self.check_read_deadline()
+            if self.frames:
+                return self.frames.popleft()
+            self.sock.settimeout(0)
+            try:
+                chunk=self.sock.recv(8192)
+            except BlockingIOError:
+                return None
+            finally:
+                self.sock.settimeout(self.timeout)
+            now=time.monotonic()
+            self.check_read_deadline(now)
+            self._feed(chunk,now)
+            return self.frames.popleft() if self.frames else None
+        except (OSError,ProtocolError):
+            self.close()
+            raise ProtocolError("Socket receive failed") from None
+
     def receive(self):
         if self.closed:
             raise ProtocolError("Connection closed")
         try:
             deadline=time.monotonic()+self.timeout
             while not self.frames:
-                remaining=deadline-time.monotonic()
+                now=time.monotonic()
+                self.check_read_deadline(now)
+                limit=min(deadline,self._partial_deadline) if self._partial_deadline is not None else deadline
+                remaining=limit-now
                 if remaining<=0:
                     raise ProtocolError("Frame deadline exceeded")
                 self.sock.settimeout(remaining)
                 chunk=self.sock.recv(8192)
-                if time.monotonic()>=deadline:
+                now=time.monotonic()
+                if now>=limit:
                     raise ProtocolError("Frame deadline exceeded")
-                if not chunk:
-                    self.decoder.finish()
-                    raise ProtocolError("Connection ended")
-                self.frames.extend(self.decoder.feed(chunk))
+                self._feed(chunk,now)
+            self.check_read_deadline()
             self.sock.settimeout(self.timeout)
             return self.frames.popleft()
         except (OSError,ProtocolError):
@@ -68,6 +121,11 @@ class WireConnection:
     def close(self):
         if not self.closed:
             self.closed=True
+            self.frames.clear()
+            self.decoder.buffer.clear()
+            self.decoder.header=None
+            self.decoder.failed=True
+            self._partial_deadline=None
             try:
                 self.sock.close()
             except OSError:

@@ -1,5 +1,5 @@
 """Offline private MSNP switchboard. No socket or authentication provider."""
-from msnp_wire import encode, text_payload, read_text, ProtocolError
+from msnp_wire import encode, text_payload, TextReassembler, ProtocolError
 from urllib.parse import unquote
 
 class Switchboard:
@@ -12,6 +12,7 @@ class Switchboard:
         self.auth_id = self.call_id = None
         self.participants = set()
         self.pending = set()
+        self._messages=TextReassembler()
 
     def next_id(self):
         self.seq += 1
@@ -23,6 +24,7 @@ class Switchboard:
 
     def fail(self):
         self.state = "closed"
+        self._messages.clear()
         raise ProtocolError("Unexpected or unsafe session state")
 
     def start(self, ticket, session_id=None):
@@ -52,9 +54,13 @@ class Switchboard:
 
     def disconnected(self):
         self.state = "closed"
+        self._messages.clear()
         pending = sorted(self.pending)
         self.pending.clear()
         return [("unknown",i) for i in pending]+[("closed",)]
+
+    def expire_messages(self):
+        self._messages.expire()
 
     def handle(self, f):
         """Events are tuples; transport must close socket on ProtocolError."""
@@ -98,7 +104,7 @@ class Switchboard:
         elif cmd == "MSG":
             if not self.ready or len(a)!=3 or a[0].lower()!=self.peer:
                 self.fail()
-            body=read_text(f)
+            body=self._messages.read(f)
             if body and body.strip():
                 return [("message",self.peer,unquote(a[1]),body)]
         else:

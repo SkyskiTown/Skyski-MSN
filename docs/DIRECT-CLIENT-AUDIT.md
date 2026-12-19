@@ -14,7 +14,7 @@
 | msnp_connect.py | 分开 DP 与 NS 白名单；显式允许 legacy TCP；禁止 DP 请求票据、重复重定向；失败关闭套接字 |
 | passport_twn.py | 支持镜像 rver/wp challenge 与无空格的 Passport1.4 返回、opaque ticket；拒绝重复状态、注入、HTTPS 跳转和密码泄漏 |
 | msnp_transport.py | 帧超时、发送边界、EOF、构造失败释放资源 |
-| msnp_wire.py | UTF-8 好友名、分片与字节长度、消息上限、重复 MIME header、错误编码和控制字符；默认 repr 不含票据与消息 |
+| msnp_wire.py | UTF-8 好友名、TCP 分帧与字节长度、跨 MSG 分段重组、消息上限、重复 MIME header、错误编码和控制字符；默认 repr 不含票据与消息 |
 | msnp_roster.py | 快照计数、群组、联系人阻止状态、第三方身份不虚构产品密钥、MSNP8 无参数 QNG |
 | msnp_dispatch.py | 服务隔离、SB 端口、联系人与本地授权双重校验；不自动接入陌生邀请 |
 | msnp_session.py | 单一联系人的 USR/CAL/JOI 或 ANS/IRO 会话；拒绝群聊与错误发送者；ACK 不代表已读 |

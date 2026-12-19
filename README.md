@@ -20,6 +20,7 @@
 - `identity_book.py`：独立持久身份库、MC > TG > MSN 显示名称选择、按认证来源分隔身份、定向一次性证明与双端确认；已接入本机 Web 签发、TG、获准 MSN 私聊及专用陌生 MSN 验证会话；明确启用自动添加的定向证明经过服务器 FL/AL 完整确认后可开启聊天，TG 来源也需先提交证明才可自动授权。MC / Email 真实验证适配器仍待开发。见 [身份与绑定](docs/IDENTITY-BINDING.md)。
 - `outbox.py`：可选 SQLite 持久化任务、Email/Telegram 用户独立 MSN 授权、幂等请求、一次性派发及 ACK 状态；不自动启用或重投未知任务。
 - `telegram_bot.py` 与 `telegram_bridge.py`：Telegram Bot API HTTPS 客户端、显式私聊绑定以及双向桥接适配器；仅离线回归通过，未进行真实 Bot 联调。
+- MSNP 私聊入站支持候选 CrossTalk 源码中的分段文字格式：按消息 ID 完整重组后才交给绑定验证和桥接，限制片数、大小、并发及等待时间。在线轮询不会阻塞等待同一 TCP 帧的后续片段；出站仍保持旧版 MSN 单条 1200 字节含 MIME 头的保守限制，不自动拆分。
 - TG 收件采用独立 SQLite 待发队列，已授权普通私聊最长保留 24 小时；实际派发复查授权及在线好友资格，未知结果不重投；Telegram 临时网络故障自动恢复，不重新登录仍在线的 CrossTalk。长时间休眠后避免过期高游标误确认随机新编号；旧库/时钟歧义暂停 Telegram 并提供安全恢复说明。详见 [Telegram](docs/TELEGRAM.md)。
 - `email_adapter.py`：兼容现有 Suite Email 私有 IM 接口、双密钥与独立授权、版本冲突、整用户撤权、队列派发及出站状态。入站历史、旧 UI 请求去重及完整 Email/Console 联调仍待开发。
 - `outbound_policy.py`：参考 CrossTalk 条款的本地统一出站检查及防刷屏规则，支持管理员追加短语和域名拒绝清单。见 [MSN 出站内容规则](docs/OUTBOUND-POLICY.md)。

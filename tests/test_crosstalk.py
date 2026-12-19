@@ -109,6 +109,50 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(self.client.poll(), [("sent", PEER, "3")])
         self.assertEqual(self.client.poll(), [("message", PEER, "好友", "你好")])
 
+    def test_partial_switchboard_frame_does_not_block_notification_or_lose_ack(self):
+        self.ready()
+        self.outgoing()
+        ident,_=self.client.send_text(PEER,"outbound")
+        payload=b"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\noutbound"
+        self.expect(1865,f"MSG {ident} A {len(payload)}\r\n".encode()+payload)
+        incoming=b"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\ninbound"
+        self.feed(1865,f"MSG {PEER} Nick {len(incoming)}\r\n".encode()+incoming[:25])
+        self.feed(1864,f"NLN AWY {PEER} Nick 0\r\n".encode())
+        self.assertEqual(self.client.poll(timeout=0.1),[("presence",PEER,"AWY")])
+        self.assertEqual(self.client.chat_state(PEER),"busy")
+        conn=self.client.sessions[PEER].connection
+        self.assertIsNotNone(conn._partial_deadline)
+        self.feed(1865,incoming[25:]+f"ACK {ident}\r\n".encode())
+        self.assertEqual(self.client.poll(),[("message",PEER,"Nick","inbound")])
+        self.assertEqual(self.client.poll(),[("sent",PEER,ident)])
+        self.assertEqual(self.client.chat_state(PEER),"ready")
+
+    def test_stalled_switchboard_fragment_expires_without_disconnect_of_notification(self):
+        self.ready()
+        self.outgoing()
+        ident,_=self.client.send_text(PEER,"outbound")
+        self.feed(1865,b"ACK ")
+        self.assertEqual(self.client.poll(),[])
+        self.assertIsNotNone(self.client.sessions[PEER].connection._partial_deadline)
+        self.client.sessions[PEER].connection._partial_deadline=0
+        self.assertEqual(self.client.poll(timeout=0),[("unknown",PEER,ident),("closed",PEER)])
+        self.assertTrue(self.client.online)
+        self.feed(1864,f"NLN BSY {PEER} Nick 0\r\n".encode())
+        self.assertEqual(self.client.poll(),[("presence",PEER,"BSY")])
+
+    def test_stalled_notification_fragment_disconnects_and_preserves_unknown(self):
+        self.ready()
+        self.outgoing()
+        ident,_=self.client.send_text(PEER,"outbound")
+        self.feed(1864,b"NLN ")
+        self.assertEqual(self.client.poll(),[])
+        self.assertIsNotNone(self.client.ns._partial_deadline)
+        self.client.ns._partial_deadline=0
+        with self.assertRaises(ProtocolError):
+            self.client.poll(timeout=0)
+        self.assertFalse(self.client.connected)
+        self.assertIn(("unknown",PEER,ident),self.client.last_close_events)
+
     def test_incoming_and_revocation(self):
         self.ready()
         self.feed(1864, f"RNG 123 {IP}:1865 CKI fixture-rng {PEER} Nick\r\n".encode())

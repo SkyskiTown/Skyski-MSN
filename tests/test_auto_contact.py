@@ -15,6 +15,7 @@ from telegram_bot import TelegramBot
 from telegram_bridge import TelegramBridge
 from test_client_runtime import ACCOUNT, configs, wait_for
 from test_telegram_bridge import ACTOR, Api, BOT, TOKEN, USER, update
+from test_msnp_wire import chunk
 
 PEER = "stranger@example.invalid"
 DEST = ("crosstalk", ACCOUNT, PEER)
@@ -120,6 +121,10 @@ class AutoContactWire(unittest.TestCase):
         payload=text_payload(body)
         self.feed(port,f"MSG {PEER} Nick {len(payload)}\r\n".encode()+payload)
 
+    def fragment(self,port,ident,part,body,*,first=False,content=b"text/plain; charset=UTF-8"):
+        payload=chunk(ident,part,body,first=first,content=content).payload
+        self.feed(port,f"MSG {PEER} Nick {len(payload)}\r\n".encode()+payload)
+
     def denied(self):
         self.assertFalse(self.r.actor_granted(ACTOR,*DEST).result(5))
         self.assertEqual(self.r.automatic_bindings().result(5),())
@@ -210,6 +215,73 @@ class AutoContactWire(unittest.TestCase):
         store=DurableOutbox(self.path/"outbox.sqlite")
         try:self.assertEqual(store.auto_contacts(),())
         finally:store.close()
+
+    def test_segmented_msn_message_reaches_telegram_once_and_only_complete(self):
+        self.sb_first=1865
+        self.sb_ports=iter((1868,1867))
+        self.activate()
+        self.chat(1868)
+        wait_for(lambda:self.events("ready"))
+        ident="{12345678-1234-1234-1234-123456789ABC}"
+        # Candidate-style packet size and a UTF-8 boundary split. Neither
+        # frame alone is the requested human message.
+        body="A"*1201+"你"+"你好，CrossTalk！"*110
+        raw=body.encode("utf-8")
+        parts=[raw[i:i+1202] for i in range(0,len(raw),1202)]
+        self.assertGreater(len(parts),1)
+        self.fragment(1868,ident,len(parts),parts[0],first=True)
+        # A subsequent ordinary MSG on this same socket is a stream
+        # barrier: the first chunk has been handled before the assertion.
+        self.message(1868,"ordinary marker")
+        wait_for(lambda:any(e.data[-1]=="ordinary marker" for e in self.events("message")))
+        self.assertEqual([e.data[-1] for e in self.events("message")],["ordinary marker"])
+        self.assertEqual(self.bridge.forward_messages(),1)
+        for i in reversed(range(1,len(parts))):
+            self.fragment(1868,ident,i,parts[i],content=None if i%2 else b"text/plain; charset=UTF-8")
+        wait_for(lambda:any(e.data[-1]==body for e in self.events("message")))
+        self.assertEqual(self.bridge.forward_messages(),1)
+        for i in range(len(parts)):
+            self.fragment(1868,ident,len(parts) if i==0 else i,parts[i],first=i==0)
+        self.message(1868,"after duplicate")
+        wait_for(lambda:any(e.data[-1]=="after duplicate" for e in self.events("message")))
+        self.assertEqual(self.bridge.forward_messages(),1)
+        sent=[p["text"] for method,p in self.api.calls if method=="sendMessage"]
+        self.assertEqual(sent.count(body),1)
+        self.assertEqual(sent[-3:],["ordinary marker",body,"after duplicate"])
+        self.assertEqual([e.data[-1] for e in self.events("message")],
+                         ["ordinary marker",body,"after duplicate"])
+
+    def test_binding_proof_never_uses_first_fragment_as_complete_command(self):
+        token=self.prepare()
+        self.assertEqual(self.tg("绑定 "+token),0)
+        self.chat(1866)
+        ident="{22345678-1234-1234-1234-123456789ABC}"
+        # The first piece looks like an exact valid proof by itself; the
+        # full logical message is not a valid statement.
+        self.fragment(1866,ident,2,("绑定 "+token).encode("utf-8"),first=True)
+        self.fragment(1866,ident,1,b" invalid suffix",content=None)
+        wait_for(lambda:self.events("binding_rejected"))
+        self.denied()
+        self.assertFalse(self.events("binding_add_queued"))
+        self.assertFalse(self.events("message"))
+        # A fresh challenge, correctly split across chunks, is valid only
+        # when the entire proof arrives and both FL/AL ACKs are confirmed.
+        token=self.prepare()
+        self.tg("绑定 "+token)
+        self.chat(1865)
+        ident="{32345678-1234-1234-1234-123456789ABC}"
+        proof=("绑定 "+token).encode("utf-8")
+        self.fragment(1865,ident,2,proof[:2],first=True)
+        self.fragment(1865,ident,1,proof[2:],content=None)
+        self.expect(1864,f"ADD 7 FL {PEER} stranger%40example.invalid\r\n".encode())
+        self.denied()
+        self.feed(1864,f"ADD 7 FL 2 {PEER} Nick\r\n".encode())
+        self.expect(1864,f"ADD 8 AL {PEER} Nick\r\n".encode())
+        self.denied()
+        self.feed(1864,f"ADD 8 AL 3 {PEER} Nick\r\n".encode())
+        wait_for(lambda:self.events("binding_chat_enabled"))
+        self.assertTrue(self.r.actor_granted(ACTOR,*DEST).result(5))
+        self.assertNotIn(token,repr(self.r.events().records))
 
 
 class AutoContactStore(unittest.TestCase):

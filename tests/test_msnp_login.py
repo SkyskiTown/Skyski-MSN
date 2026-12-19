@@ -71,6 +71,44 @@ class LoginTests(unittest.TestCase):
                 with self.assertRaises(ProtocolError):
                     c.receive()
             self.assertTrue(s.closed)
+    def test_nonblocking_ready_receive_keeps_deadline_and_original_socket_mode(self):
+        import socket
+        from unittest.mock import patch
+        a,b=socket.socketpair()
+        self.addCleanup(a.close); self.addCleanup(b.close)
+        with WireConnection(a,timeout=2) as c:
+            self.assertIsNone(c.receive_ready())  # no readable data
+            self.assertEqual(a.gettimeout(),2)
+            b.sendall(b"ACK ")
+            with patch("msnp_transport.time.monotonic",return_value=100):
+                self.assertIsNone(c.receive_ready())
+            deadline=c._partial_deadline
+            self.assertEqual(deadline,102)
+            b.sendall(b"1\r")
+            with patch("msnp_transport.time.monotonic",return_value=101):
+                self.assertIsNone(c.receive_ready())
+            self.assertEqual(c._partial_deadline,deadline)
+            b.sendall(b"\nACK ")
+            with patch("msnp_transport.time.monotonic",return_value=101.5):
+                self.assertEqual(c.receive_ready(),Frame("ACK",("1",)))
+            self.assertEqual(c._partial_deadline,103.5)
+            with self.assertRaises(ProtocolError):
+                c.check_read_deadline(103.5)
+            self.assertTrue(c.closed)
+            self.assertFalse(c.frames)
+            self.assertFalse(c.decoder.buffer)
+
+    def test_ready_mode_can_finish_fragment_left_by_blocking_login_read(self):
+        # Here exact recv boundaries are injected; the preceding regression
+        # and DirectTests use real socketpairs and network fragmentation.
+        s=FakeSocket([b"ACK 1\r\nACK ",b"2\r\n"])
+        with WireConnection(s,timeout=2) as c:
+            self.assertEqual(c.receive(),Frame("ACK",("1",)))
+            self.assertIsNotNone(c._partial_deadline)
+            self.assertEqual(c.receive_ready(),Frame("ACK",("2",)))
+            self.assertIsNone(c._partial_deadline)
+            with self.assertRaises(ProtocolError):
+                c.receive_ready()
     def test_explicit_legacy_and_allowlist(self):
         calls=[]
         def connect(addr,timeout):
