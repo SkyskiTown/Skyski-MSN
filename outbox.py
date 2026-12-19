@@ -75,6 +75,17 @@ class InboxView:
     updated_at: int
 
 
+@dataclass(frozen=True)
+class TelegramRouteStats:
+    granted: bool
+    outgoing_pending: int = 0
+    outgoing_in_flight: int = 0
+    incoming_pending: int = 0
+    incoming_in_flight: int = 0
+    outgoing: tuple[JobView,...] = ()
+    incoming: tuple[InboxView,...] = ()
+
+
 def _private_file(path):
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -421,6 +432,32 @@ class DurableOutbox:
             row = self._grant(db,actor,destination)
             return self._version(db,actor), bool(row and row["enabled"])
 
+    def telegram_route_stats(self,actor,provider,account,peer):
+        """One route-specific snapshot; no bodies, addresses from other routes,
+        or history for an actor without an enabled grant."""
+        actor,destination=actor_id(actor),route(provider,account,peer)
+        if not re.fullmatch(r"telegram:[1-9][0-9]*\.[1-9][0-9]*",actor):
+            raise ValueError("Invalid Telegram actor")
+        scope=(actor,*destination)
+        where="actor=? AND provider=? AND account=? AND peer=?"
+        with self._tx() as db:
+            grant=self._grant(db,actor,destination)
+            if grant is None or not grant["enabled"]:
+                return TelegramRouteStats(False)
+            self._expire_telegram_jobs(db)
+            self._maintain_inbox(db)
+            out_counts=dict(db.execute(f"""SELECT status,count(*) FROM jobs WHERE {where}
+                AND status IN ('pending','dispatching','awaiting_ack') GROUP BY status""",scope))
+            in_counts=dict(db.execute(f"""SELECT status,count(*) FROM telegram_inbox WHERE {where}
+                AND status IN ('pending','dispatching') GROUP BY status""",scope))
+            outgoing=tuple(self._view(r) for r in db.execute(
+                f"SELECT * FROM jobs WHERE {where} ORDER BY rowid DESC LIMIT 5",scope))
+            incoming=tuple(self._inbox_view(r) for r in db.execute(
+                f"SELECT * FROM telegram_inbox WHERE {where} ORDER BY rowid DESC LIMIT 5",scope))
+            return TelegramRouteStats(True,out_counts.get("pending",0),
+                out_counts.get("dispatching",0)+out_counts.get("awaiting_ack",0),
+                in_counts.get("pending",0),in_counts.get("dispatching",0),outgoing,incoming)
+
     def telegram_receive_grants(self, provider, account, peer):
         """Capture active grant versions for this incoming route, not text."""
         destination = route(provider, account, peer)
@@ -585,6 +622,20 @@ class DurableOutbox:
             else:
                 self._revoke_write(db, actor, destination)
             self._bump(db, actor)
+
+    def revoke_telegram_outside_peers(self,provider,account,peers):
+        """Explicit local allow-list removal also revokes send-only bindings."""
+        if provider not in ("crosstalk","selfhost"):
+            raise ValueError("Invalid MSN provider")
+        account=address(account)
+        allowed={address(peer) for peer in peers}
+        with self._tx() as db:
+            rows=db.execute("""SELECT actor,peer FROM grants WHERE provider=? AND account=?
+                AND actor LIKE 'telegram:%' AND enabled=1""",(provider,account)).fetchall()
+            for actor,peer in rows:
+                if peer not in allowed:
+                    self._revoke_write(db,actor,(provider,account,peer))
+                    self._bump(db,actor)
 
     def revoke_destination(self,provider,account,peer):
         """Revoke all independent grants for a deleted/blocked MSN contact."""

@@ -30,6 +30,32 @@ class InboxTests(unittest.TestCase):
         self.addCleanup(store.close)
         return store
 
+    def test_route_stats_counts_and_history_are_scoped_to_current_grant(self):
+        self.store.grant(ACTOR,*DEST)
+        self.store.grant(OTHER,*DEST)
+        other=("selfhost","backup@example.invalid",DEST[2])
+        self.store.grant(ACTOR,*other)
+        for i in range(7):
+            self.store.enqueue(ACTOR,*DEST,f"req-{i}","outbound")
+            self.capture(f"incoming {i}")
+        self.store.enqueue(ACTOR,*other,"other-route","not this route")
+        self.capture("other bot",actor=OTHER)
+        self.capture("other route",dest=other)
+        first=self.history()[-1]
+        self.claim(first.id)
+        stats=self.store.telegram_route_stats(ACTOR,*DEST)
+        self.assertTrue(stats.granted)
+        self.assertEqual((stats.outgoing_pending,stats.outgoing_in_flight,
+                          stats.incoming_pending,stats.incoming_in_flight),(7,0,6,1))
+        self.assertEqual(len(stats.outgoing),5)
+        self.assertEqual(len(stats.incoming),5)
+        self.assertTrue(all(j.actor==ACTOR and (j.provider,j.account,j.peer)==DEST
+                            for j in (*stats.outgoing,*stats.incoming)))
+        self.store.revoke(ACTOR,*DEST)
+        stats=self.store.telegram_route_stats(ACTOR,*DEST)
+        self.assertFalse(stats.granted)
+        self.assertEqual((stats.outgoing,stats.incoming),((),()))
+
     def capture(self,text="fixture",actor=ACTOR,dest=DEST):
         return self.store.capture_inbox(actor,*dest,text)
 

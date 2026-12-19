@@ -16,7 +16,7 @@ from threading import Event as Signal, Lock, Thread, current_thread
 import time
 
 from connection_manager import AccountConfig, ConnectionManager, ConnectionRef, DeliveryRef
-from msnp_roster import address, CONTACT_ACTIONS
+from msnp_roster import address, CONTACT_ACTIONS, OFFLINE_STATES, UNCONFIRMED
 from msnp_wire import ProtocolError, text_payload
 from passport_twn import TicketError
 from msnp_login import LoginRejected
@@ -584,6 +584,9 @@ class ClientRuntime:
     def telegram_grant_view(self, actor, provider, account, peer):
         return self._outbox_submit("telegram_grant_view",actor_id(actor),*self._route(provider,account,peer))
 
+    def telegram_route_status(self,actor,provider,account,peer):
+        return self._outbox_submit("telegram_route_status",actor_id(actor),*self._route(provider,account,peer))
+
     def automatic_bindings(self):
         return self._outbox_submit("automatic_bindings")
 
@@ -695,6 +698,36 @@ class ClientRuntime:
             raise
         return self._outbox.status(actor, job_id)
 
+    def _telegram_route_status(self,manager,actor,provider,account,peer):
+        # Gather the durable queue and the live route in one owner command.
+        # A service switch or grant change cannot occur between these reads.
+        stats=self._outbox.telegram_route_stats(actor,provider,account,peer)
+        if not stats.granted:
+            return "disabled",stats
+        ref=manager.active
+        if ref is None:
+            return "offline",stats
+        if (ref.provider,ref.account)!=(provider,account):
+            return "different_connection",stats
+        if not manager.online:
+            return "synchronizing",stats
+        contact=next((c for c in manager.contacts(ref) if getattr(c,"account",None)==peer),None)
+        if contact is None or not contact.in_contacts:
+            return "contact_missing",stats
+        if contact.blocked:
+            return "contact_blocked",stats
+        if contact.changing:
+            return "contact_changing",stats
+        if not contact.allowed or not contact.eligible:
+            return "contact_denied",stats
+        state=manager.chat_state(ref,peer)
+        if state=="unavailable":
+            if contact.presence in OFFLINE_STATES:
+                state="peer_offline"
+            elif contact.presence==UNCONFIRMED:
+                state="peer_unconfirmed"
+        return state,stats
+
     def _execute(self, manager, cmd):
         name, args = cmd.name, cmd.args
         previous = manager.active
@@ -731,6 +764,9 @@ class ClientRuntime:
                     for p,a,peer,*_ in self._outbox.auto_contacts():
                         if (p,a)==(ref.provider,ref.account) and peer not in peers:
                             self._cancel_binding_route(ref,peer)
+                    # The receive catalog omits send-only TG bindings. An
+                    # explicit allow-list removal must revoke those too.
+                    self._outbox.revoke_telegram_outside_peers(ref.provider,ref.account,peers)
                     self._reconcile_auto(manager)
                 self._publish(getattr(manager, name)(*args))
                 result = None
@@ -742,6 +778,8 @@ class ClientRuntime:
                 self._receiver_bot_id,self._receiver_routes=bot_id,routes
                 self._outbox.reconcile_inbox(self._receive_routes())
                 result=None
+            elif name=="telegram_route_status":
+                result=self._telegram_route_status(manager,*args)
             elif name=="pending_telegram_jobs":
                 ref,bot_id=args
                 result=() if manager.active!=ref or not manager.online else \

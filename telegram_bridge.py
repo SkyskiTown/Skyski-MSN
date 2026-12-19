@@ -227,6 +227,7 @@ class TelegramBridge:
         self._open_at = {}
         self._dispatch_ref = None
         self._dispatch_cursor = None
+        self._pending_inbox_result = None
         self._dispatch_progress = False
         self._fast_poll = False
         self._control_users = OrderedDict()
@@ -344,8 +345,8 @@ class TelegramBridge:
         if binding is None:
             return "未启用聊天绑定。请联系管理员。"
         actor=binding.actor(self.bot_id)
-        version,granted=self.runtime.telegram_grant_view(actor,*binding.destination).result()
         if command=="/stop":
+            version,granted=self.runtime.telegram_grant_view(actor,*binding.destination).result()
             if granted:
                 try:
                     self.runtime.telegram_grant(actor,*binding.destination,False,version).result()
@@ -354,32 +355,49 @@ class TelegramBridge:
                         raise
                     return "授权状态刚刚发生变化，请重新发送 /stop 确认撤权。"
             return "聊天授权已撤销，未派发的消息已取消。已开始的发送无法撤回。重新启用需管理员确认。"
-        snap=self.runtime.snapshot()
-        connected=(snap.state=="online" and snap.connection is not None and
-                   (snap.connection.provider,snap.connection.account)==binding.destination[:2])
-        if not granted:
+        state,stats=self.runtime.telegram_route_status(actor,*binding.destination).result()
+        if not stats.granted:
             return "聊天授权未启用。请联系管理员。"
+        states={"offline":"MSN 未连接，等待管理员连接",
+                "different_connection":"当前连接不是本绑定的 MSN 服务或账户",
+                "synchronizing":"MSN 正在同步联系人",
+                "contact_missing":"MSN 已连接，但联系人不在好友列表",
+                "contact_blocked":"MSN 已连接，但联系人已屏蔽",
+                "contact_denied":"MSN 已连接，但本地联系人未授权",
+                "contact_changing":"MSN 正在修改联系人",
+                "peer_offline":"MSN 已连接，联系人离线或隐身",
+                "peer_unconfirmed":"MSN 已连接，联系人状态待确认",
+                "idle":"MSN 已连接，等待建立私聊",
+                "opening":"MSN 已连接，正在建立私聊",
+                "waiting":"MSN 已连接，等待聊天槽位或其他邀请",
+                "ready":"MSN 私聊已就绪",
+                "busy":"MSN 私聊等待上一条消息确认",
+                "unavailable":"MSN 已连接，当前不可建立私聊"}
         names={"pending":"待发送","dispatching":"发送中","awaiting_ack":"待服务器确认",
                "sent":"服务器已确认（非已读）","unknown":"结果未知，请勿盲目重发",
                "cancelled":"已取消/拒绝"}
-        rows=[j for j in self.runtime.list_jobs(actor,limit=50).result()
-              if (j.provider,j.account,j.peer)==binding.destination][:5]
-        # Avoid exposing addresses, message contents, other users or routes.
-        lines=["聊天授权已启用；"+("MSN 已连接" if connected else "MSN 未连接，等待同步"),
+        reasons={"expired":"待发送已过期（未发送）","policy_blocked":"内容规则阻止（未发送）",
+                 "rate_limited":"触发发送限额（未发送）"}
+        # Avoid exposing addresses, arbitrary request IDs, message contents,
+        # other users or routes. Count before limiting histories to five.
+        lines=["聊天授权已启用；"+states.get(state,"MSN 当前不可用"),
+               f"TG → MSN：{stats.outgoing_pending} 条待发送，{stats.outgoing_in_flight} 条发送中/待确认",
+               (f"MSN → TG：{stats.incoming_pending} 条待发送，{stats.incoming_in_flight} 条发送中"
+                if binding.receive else "MSN → TG：未启用收件"),
                "最近投递："]
-        for j in rows:
+        for j in stats.outgoing:
             parts=j.request_id.split(":")
-            label=f"第{parts[2]}代/{parts[3]}" if len(parts)==4 and parts[0]=="tg" else parts[-1]
-            status="待发送已过期（未发送）" if j.rejection=="expired" else names[j.status]
-            lines.append(f"{label}：{status}")
-        if not rows:
+            standard=len(parts) in (3,4) and parts[:2]==["tg",str(self.bot_id)] and all(
+                p.isascii() and p.isdigit() for p in parts[2:])
+            label=(f"第{parts[2]}代/{parts[3]}" if len(parts)==4 else parts[2]) if standard else "历史消息"
+            lines.append(f"{label}：{reasons.get(j.rejection,names[j.status])}")
+        if not stats.outgoing:
             lines.append("暂无消息")
-        incoming=self.runtime.telegram_inbox_history(actor,*binding.destination).result()
         lines.append("最近 MSN → TG：")
         inbox_names={**names,"sent":"Telegram 已接受（非已读）","rejected":"Telegram 拒绝",
-                     "expired":"待发送已过期"}
-        lines.extend(inbox_names[j.status] for j in incoming)
-        if not incoming:
+                     "expired":"待发送已过期（未发送）"}
+        lines.extend(inbox_names[j.status] for j in stats.incoming)
+        if not stats.incoming:
             lines.append("暂无消息")
         return "\n".join(lines)
 
@@ -495,6 +513,9 @@ class TelegramBridge:
         ref = snap.connection
         if ref != self._dispatch_ref:
             self._dispatch_ref, self._dispatch_cursor = ref, None
+            # XFR cooldowns belong to one explicitly selected connection.
+            # A new login must not inherit a stale invitation wait.
+            self._open_at.clear()
         # One scoped query rather than one query per binding. Only currently
         # configured routes participate; unknown/stale routes cannot block them.
         candidates = {}
@@ -528,13 +549,14 @@ class TelegramBridge:
                 key = b.destination
                 now = time.monotonic()
                 if now >= self._open_at.get(key,0):
-                    self._open_at[key] = now+30
                     try:
                         if self.runtime.open_job_chat(ref,actor,job.id).result():
+                            self._open_at[key] = now+30
                             self._dispatch_progress = True
                     except RuntimeOperationError as exc:
                         if exc.code not in ("protocol_error","not_allowed"):
                             raise
+                        self._open_at[key] = now+30
             elif state == "ready":
                 try:
                     outcome = self.runtime.dispatch_job(ref,actor,job.id).result()
@@ -552,8 +574,32 @@ class TelegramBridge:
                 self._dispatch_cursor = ordered[0]
         return count
 
+    def _flush_inbox_result(self):
+        if self._pending_inbox_result is not None:
+            ident,status=self._pending_inbox_result
+            # Retrying this idempotent SQLite state transition never calls
+            # Telegram. The slot contains only metadata, never message text.
+            self.runtime.finish_telegram_inbox(ident,status).result()
+            self._pending_inbox_result=None
+
+    def _finish_inbox_result(self,ident,status):
+        if self._pending_inbox_result is not None:
+            raise RuntimeError("Unfinished Telegram inbox result")
+        self._pending_inbox_result=(ident,status)
+        self._flush_inbox_result()
+
+    def _finish_after_error(self,ident,status):
+        # Preserve the original API error (especially retry_after, permanent
+        # auth errors or shutdown) if only the local commit queue is busy.
+        try:
+            self._finish_inbox_result(ident,status)
+        except RuntimeOperationError as exc:
+            if exc.code!="runtime_busy":
+                raise
+
     def forward_messages(self,stop=None):
         self._require()
+        self._flush_inbox_result()
         snap=self.runtime.snapshot()
         if snap.state!="online" or snap.connection is None:
             return 0
@@ -571,20 +617,20 @@ class TelegramBridge:
             # Claim commit is the irreversible dispatch boundary. Never
             # reattempt a claimed message, even after a missing HTTP response.
             if stop is not None and stop.is_set():
-                self.runtime.finish_telegram_inbox(item.id,"cancelled").result()
+                self._finish_inbox_result(item.id,"cancelled")
                 break
             try:
                 self.bot.send_text(int(actor.rsplit(".",1)[-1]),body)
             except TelegramError as exc:
-                status="rejected" if exc.code==403 else "unknown"
-                self.runtime.finish_telegram_inbox(item.id,status).result()
                 if exc.code==403:
+                    self._finish_inbox_result(item.id,"rejected")
                     continue
+                self._finish_after_error(item.id,"unknown")
                 raise
             except BaseException:
-                self.runtime.finish_telegram_inbox(item.id,"unknown").result()
+                self._finish_after_error(item.id,"unknown")
                 raise
-            self.runtime.finish_telegram_inbox(item.id,"sent").result()
+            self._finish_inbox_result(item.id,"sent")
             count+=1
         return count
 
@@ -592,6 +638,9 @@ class TelegramBridge:
         self._require()
         if stop is not None and stop.is_set():
             return
+        # Finalize an already-claimed result before showing /status or
+        # claiming anything new. This is a local write, not another send.
+        self._flush_inbox_result()
         # Read controls (especially /stop) before claiming pending messages.
         # This respects revocations in the fetched batch, not updates that
         # have not yet reached this worker.
@@ -608,15 +657,15 @@ class TelegramBridge:
         self._fast_poll = bool(accepted or self._dispatch_progress or forwarded)
 
     def run(self, stop, *, on_state=None):
-        """Explicit worker; recover transient Telegram faults only.
+        """Explicit worker; recover transient API or local queue saturation.
 
-        Keep the same ledger and runtime for the whole recovery. A failed
-        send has already been ended as unknown (or its control offset
-        committed); never repeat it. Permanent API/TLS or local errors
-        propagate to the host rather than being retried.
+        Keep the same ledger and runtime for recovery. Never retransmit an
+        already-claimed send; retain only its terminal result until the
+        idempotent SQLite write succeeds. Other local errors remain fatal.
         """
         delay=1
         recovering=False
+        reverify_bot=False
         def state(value):
             if on_state is not None:
                 on_state(value)
@@ -626,10 +675,11 @@ class TelegramBridge:
                     self.start()
                     if not recovering and not stop.is_set():
                         state("running")
-                elif recovering:
-                    # Prove that the configured bot is still the one
-                    # authenticated by Telegram, before resuming its work.
+                elif reverify_bot:
+                    # Only recovery from API/transport failure needs getMe.
+                    # Local queue pressure is not a Telegram auth failure.
                     self.bot.identify()
+                reverify_bot=False
                 if stop.is_set():
                     break
                 self.cycle(stop,retry_reads=False)
@@ -639,8 +689,19 @@ class TelegramBridge:
                 if stop.is_set():
                     break
                 recovering=True
+                reverify_bot=True
                 state("recovering")
                 if stop.wait(max(delay,exc.retry_after)):
+                    break
+                delay=min(delay*2,60)
+            except RuntimeOperationError as exc:
+                if exc.code!="runtime_busy":
+                    raise
+                if stop.is_set():
+                    break
+                recovering=True
+                state("recovering")
+                if stop.wait(delay):
                     break
                 delay=min(delay*2,60)
             else:
@@ -655,7 +716,17 @@ class TelegramBridge:
 
     def close(self):
         self.started = False
-        self.ledger.close()
+        try:
+            # The host joins this worker before stopping its runtime. Try
+            # once to finalize metadata even if stop/terminal API failure
+            # interrupted recovery. A crash/unavailable runtime still leaves
+            # dispatching for conservative unknown on next startup.
+            self._flush_inbox_result()
+        except RuntimeOperationError as exc:
+            if exc.code not in ("runtime_busy","runtime_closed"):
+                raise
+        finally:
+            self.ledger.close()
 
     def __enter__(self):
         try:

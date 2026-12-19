@@ -187,7 +187,8 @@ class BridgeClient(Stub):
     def chat_state(self,peer):
         self.check()
         c=self.roster_fixture.get(peer)
-        if peer not in self.allowed or c is None or not c.in_contacts or c.blocked:
+        if (peer not in self.allowed or c is None or not c.in_contacts or c.blocked or
+                c.changing or c.presence in ("FLN","HDN")):
             return "unavailable"
         return "ready" if self.ready else "idle"
     def open_chat(self,peer):
@@ -356,6 +357,128 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(b.ledger.offset(),0)
         self.assertEqual(b.poll_updates(),1)
 
+    def test_supervised_local_queue_saturation_retries_uncommitted_update(self):
+        self.grant(); b=self.bridge()
+        self.api.updates=[update(1)]
+        original=self.runtime.enqueue_job
+        attempts=[]
+        def busy_once(*a,**kw):
+            attempts.append(b.ledger.offset())
+            if len(attempts)==1:
+                raise RuntimeOperationError("runtime_busy")
+            return original(*a,**kw)
+        class Stop:
+            def __init__(self): self.waits=[]
+            def is_set(self): return len(self.waits)>=2
+            def wait(self,delay):
+                self.waits.append(delay)
+                return self.is_set()
+        stop=Stop()
+        states=[]
+        with patch.object(self.runtime,"enqueue_job",side_effect=busy_once):
+            b.run(stop,on_state=states.append)
+        self.assertEqual(attempts,[0,0])
+        self.assertEqual(b.ledger.offset(),2)
+        self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),1)
+        self.assertEqual(states,["recovering","running"])
+        self.assertEqual(stop.waits,[1,0.25])
+        self.assertEqual(sum(m=="getMe" for m,_ in self.api.calls),1)
+
+    def test_queue_full_after_http_accept_only_retries_local_result(self):
+        self.grant(); b=self.bridge(); self.online()
+        self.emit("accepted once")
+        self.emit("second delivery")
+        original=self.runtime.finish_telegram_inbox
+        attempts=[]
+        def busy_once(ident,status):
+            attempts.append((ident,status))
+            if len(attempts)==1:
+                raise RuntimeOperationError("runtime_busy")
+            return original(ident,status)
+        class Stop:
+            def __init__(self): self.waits=[]
+            def is_set(self): return len(self.waits)>=2
+            def wait(self,delay):
+                self.waits.append(delay)
+                return self.is_set()
+        stop=Stop()
+        states=[]
+        with patch.object(self.runtime,"finish_telegram_inbox",side_effect=busy_once):
+            b.run(stop,on_state=states.append)
+        self.assertEqual(attempts[0],attempts[1])
+        self.assertEqual([s for _,s in attempts],["sent","sent","sent"])
+        self.assertIsNone(b._pending_inbox_result)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],
+                         ["accepted once","second delivery"])
+        self.assertEqual([j.status for j in self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)],
+                         ["sent","sent"])
+        self.assertEqual(states,["recovering","running"])
+        self.assertEqual(stop.waits,[1,0.25])
+        self.assertEqual(sum(m=="getMe" for m,_ in self.api.calls),1)
+
+    def test_busy_result_commit_preserves_telegram_retry_after_and_never_resends(self):
+        self.grant(); b=self.bridge(); self.online()
+        self.emit("ambiguous send")
+        self.emit("next send")
+        original_finish=self.runtime.finish_telegram_inbox
+        original_send=b.bot.send_text
+        attempts=[]; sent=[]
+        def busy_once(ident,status):
+            attempts.append((ident,status))
+            if len(attempts)==1:
+                raise RuntimeOperationError("runtime_busy")
+            return original_finish(ident,status)
+        def send_once(user,body):
+            sent.append(body)
+            if len(sent)==1:
+                raise TelegramError(429,retry_after=73)
+            return original_send(user,body)
+        class Stop:
+            def __init__(self): self.waits=[]
+            def is_set(self): return len(self.waits)>=2
+            def wait(self,delay):
+                self.waits.append(delay)
+                return self.is_set()
+        stop=Stop()
+        with patch.object(self.runtime,"finish_telegram_inbox",side_effect=busy_once), \
+             patch.object(b.bot,"send_text",side_effect=send_once):
+            b.run(stop)
+        self.assertEqual(stop.waits,[73,0.25])
+        self.assertEqual(attempts[0],attempts[1])
+        self.assertEqual([s for _,s in attempts],["unknown","unknown","sent"])
+        self.assertEqual(sent,["ambiguous send","next send"])
+        self.assertEqual([j.status for j in self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)],
+                         ["sent","unknown"])
+        self.assertEqual(sum(m=="getMe" for m,_ in self.api.calls),2)
+
+    def test_local_busy_open_and_new_connection_do_not_inherit_invite_cooldown(self):
+        self.grant(); b=self.bridge(); ref=self.online()
+        self.api.updates=[update(1)]
+        self.assertEqual(b.poll_updates(),1)
+        with patch.object(self.runtime,"open_job_chat",side_effect=RuntimeOperationError("runtime_busy")):
+            with self.assertRaises(RuntimeOperationError):
+                b.dispatch_pending()
+        self.assertNotIn(DEST,b._open_at)
+        self.assertEqual(b.dispatch_pending(),0)
+        self.assertIn(("open",PEER),self.clients[-1].calls)
+        self.assertIn(DEST,b._open_at)
+        self.runtime.disconnect(ref).result(5)
+        self.online()
+        self.assertEqual(b.dispatch_pending(),0)
+        self.assertIn(("open",PEER),self.clients[-1].calls)
+        self.assertEqual(b.dispatch_pending(),1)
+        wait_for(lambda:self.runtime.list_jobs(ACTOR).result(5)[0].status=="sent")
+
+    def test_unrelated_local_failure_does_not_enter_recovery(self):
+        self.grant(); b=self.bridge()
+        self.api.updates=[update(1)]
+        stop=threading.Event()
+        with patch.object(self.runtime,"enqueue_job",side_effect=RuntimeOperationError("runtime_closed")):
+            with self.assertRaises(RuntimeOperationError) as err:
+                b.run(stop)
+        self.assertEqual(err.exception.code,"runtime_closed")
+        self.assertEqual(b.ledger.offset(),0)
+
     def emit(self,body):
         self.clients[-1].events=[("message",PEER,"Nickname",body)]
         wait_for(lambda:any(e.kind=="message" and e.data[-1]==body for e in self.runtime.events().records))
@@ -516,6 +639,66 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(b.ledger.offset(),0)
         b.poll_updates()
         self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),1)
+
+    def test_status_reports_scoped_live_route_and_queue_counts(self):
+        self.grant(); b=self.bridge()
+        self.api.updates=[update(1,"private message")]
+        self.assertEqual(b.poll_updates(),1)
+        self.runtime.enqueue_job(ACTOR,*DEST,"opaque-private-request","another").result(5)
+        # Historical/current jobs in another route for this same actor can
+        # never hide the active route's last five records or inflate counts.
+        other=("selfhost","backup@example.invalid",PEER)
+        self.runtime.grant_actor(ACTOR,*other).result(5)
+        for i in range(51):
+            self.runtime.enqueue_job(ACTOR,*other,f"other-{i}","other message").result(5)
+        status=b._command(USER,"/status")
+        self.assertIn("MSN 未连接",status)
+        self.assertIn("2 条待发送",status)
+        self.assertIn("1：待发送",status)
+        for secret in (PEER,ACCOUNT,"backup@example.invalid","private message",
+                       "opaque-private-request","other-50","51 条待发送"):
+            self.assertNotIn(secret,status)
+        backup=self.runtime.connect("selfhost",password="fixture",allow_legacy_tcp=True).result(5)
+        wait_for(lambda:self.runtime.snapshot().state=="online")
+        self.assertIn("不是本绑定",b._command(USER,"/status"))
+        self.runtime.disconnect(backup).result(5)
+        self.online()
+        self.assertIn("等待建立私聊",b._command(USER,"/status"))
+        self.emit("waiting incoming")
+        self.assertIn("MSN → TG：1 条待发送",b._command(USER,"/status"))
+        c=self.clients[-1]
+        contact=c.roster_fixture[PEER]
+        c.roster_fixture[PEER]=replace(contact,presence="FLN")
+        self.assertIn("联系人离线或隐身",b._command(USER,"/status"))
+        c.roster_fixture[PEER]=replace(contact,changing=True)
+        self.assertIn("正在修改联系人",b._command(USER,"/status"))
+        c.roster_fixture[PEER]=replace(contact,blocked=True)
+        self.assertIn("联系人已屏蔽",b._command(USER,"/status"))
+        c.roster_fixture.clear()
+        self.assertIn("联系人不在好友列表",b._command(USER,"/status"))
+        c.roster_fixture[PEER]=contact
+        b.dispatch_pending()
+        self.assertIn("私聊已就绪",b._command(USER,"/status"))
+
+    def test_send_only_binding_is_revoked_on_explicit_allowlist_removal(self):
+        self.grant()
+        b=self.bridge([Binding(USER,*DEST,receive=False)])
+        ref=self.online()
+        self.api.updates=[update(1,"must not revive")]
+        self.assertEqual(b.poll_updates(),1)
+        job=self.runtime.list_jobs(ACTOR).result(5)[0]
+        self.assertIn("未启用收件",b._command(USER,"/status"))
+        self.runtime.set_allowed_peers(ref,[]).result(5)
+        self.assertFalse(self.runtime.actor_granted(ACTOR,*DEST).result(5))
+        self.assertEqual(self.runtime.job_status(ACTOR,job.id).result(5).status,"cancelled")
+        self.runtime.set_allowed_peers(ref,[PEER]).result(5)
+        self.assertEqual(b.dispatch_pending(),0)
+        self.assertFalse(self.runtime.actor_granted(ACTOR,*DEST).result(5))
+        self.assertIn("授权未启用",b._command(USER,"/status"))
+        self.api.updates=[update(2,"still unauthorized")]
+        self.assertEqual(b.poll_updates(),0)
+        self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),1)
+        self.assertFalse(any(c[0] in ("open","send") for c in self.clients[-1].calls))
 
     def test_private_commands_status_and_stop_no_cross_user_disclosure(self):
         self.grant()

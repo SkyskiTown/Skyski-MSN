@@ -11,7 +11,7 @@ async function api(path,payload={},session=epoch){
   if(!res.ok){const err=new Error(data.error||"request_failed");err.data=data;err.status=res.status;throw err}
   return data;
 }
-const stateLabels={offline:"离线",connecting:"正在登录",synchronizing:"同步联系人",online:"在线",stopping:"正在停止",stopped:"已停止",disabled:"未启用",configured:"已配置",starting:"正在启动",running:"运行中",recovering:"Telegram 暂不可用，正在自动恢复",cursor_review:"Telegram 游标待检查（已暂停，见部署文档）",failed:"已停止（错误）",authenticated:"已认证"};
+const stateLabels={offline:"离线",connecting:"正在登录",synchronizing:"同步联系人",online:"在线",stopping:"正在停止",stopped:"已停止",disabled:"未启用",configured:"已配置",starting:"正在启动",running:"运行中",recovering:"Telegram 桥接正在自动恢复",cursor_review:"Telegram 游标待检查（已暂停，见部署文档）",failed:"已停止（错误）",authenticated:"已认证"};
 const loginLabels={authentication_failed:"认证未通过，请核对账户及密码",auth_tls_error:"认证 HTTPS 证书或 TLS 验证失败",auth_network_error:"无法连接 HTTPS 认证服务",auth_response_invalid:"认证服务响应不兼容",auth_redirect_blocked:"已阻止认证重定向",auth_challenge_unsupported:"不支持服务器认证挑战",server_rate_limited:"服务器报告限流，请稍后手动重试",server_unavailable:"服务器暂不可用",account_suspended:"服务器报告账户已停用",account_domain_rejected:"服务器拒绝此账户域名",account_not_authorized:"服务器报告账户未获授权",account_verification_required:"服务器要求验证账户",client_update_required:"服务器要求更新客户端",challenge_rejected:"服务器拒绝挑战响应",session_conflict:"服务器报告会话冲突",login_rejected:"服务器拒绝登录",protocol_error:"登录协议不兼容或连接中断",network_error:"网络连接失败",invalid_input:"账户或登录参数无效"};
 const serviceLabels={crosstalk:"CrossTalk（首选）",selfhost:"自建服务（备用）"};
 function ref(){return snapshot?.connection?.generation}
