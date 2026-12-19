@@ -196,7 +196,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(b.poll_updates(),1)
 
     def emit(self,body):
-        self.clients[0].events=[("message",PEER,"Nickname",body)]
+        self.clients[-1].events=[("message",PEER,"Nickname",body)]
         wait_for(lambda:any(e.kind=="message" and e.data[-1]==body for e in self.runtime.events().records))
 
     def test_msn_to_telegram_only_authorized_private_binding(self):
@@ -212,6 +212,46 @@ class BridgeTests(unittest.TestCase):
         self.emit("revoked")
         self.assertEqual(b.forward_messages(),0)
         self.assertEqual(len([m for m,p in self.api.calls if m=="sendMessage"]),1)
+
+    def test_grant_never_exposes_pregrant_or_previous_epoch_messages(self):
+        b=self.bridge(); self.online()
+        self.emit("before authorization")
+        self.grant()
+        self.assertEqual(b.forward_messages(),0)
+        self.emit("old grant epoch")
+        self.runtime.revoke_actor(ACTOR,*DEST).result(5)
+        self.grant()
+        self.assertEqual(b.forward_messages(),0)
+        self.emit("allowed new message")
+        self.assertEqual(b.forward_messages(),1)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],["allowed new message"])
+
+    def test_disconnect_between_worker_commands_is_not_a_fatal_error(self):
+        self.grant(); b=self.bridge(); ref=self.online()
+        self.api.updates=[update(1)]
+        b.poll_updates()
+        def disconnected(*args):
+            self.runtime.disconnect(ref).result(5)
+            f=Future(); f.set_exception(RuntimeOperationError("not_allowed")); return f
+        with patch.object(self.runtime,"chat_state",side_effect=disconnected):
+            self.assertEqual(b.dispatch_pending(),0)
+        self.assertEqual(self.runtime.list_jobs(ACTOR).result(5)[0].status,"pending")
+        ref=self.online()
+        self.emit("disconnect while forwarding")
+        with patch.object(self.runtime,"contacts",side_effect=disconnected):
+            self.assertEqual(b.forward_messages(),0)
+        self.online()
+        self.emit("new connection")
+        self.assertEqual(b.forward_messages(),1)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],["new connection"])
+
+    def test_oversized_incoming_text_does_not_stop_bridge(self):
+        self.grant(); b=self.bridge(); self.online()
+        self.emit("x"*4097)
+        self.emit("😀"*2049)
+        self.emit("ordinary")
+        self.assertEqual(b.forward_messages(),1)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],["ordinary"])
 
     def test_receive_requires_separate_binding_optin(self):
         self.grant(); b=self.bridge([Binding(USER,*DEST,receive=False)]); self.online()

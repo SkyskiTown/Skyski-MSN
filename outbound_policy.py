@@ -25,7 +25,7 @@ class PolicyRejected(ValueError):
 
 def normalized(value):
     # Normalize for detection only; keep legitimate original Unicode text.
-    value=unicodedata.normalize("NFKC",value).casefold()
+    value=unicodedata.normalize("NFKC",value).casefold().replace("’", "'").replace("‘", "'")
     value="".join(c for c in value if unicodedata.category(c)!="Cf")
     return " ".join(value.split())
 

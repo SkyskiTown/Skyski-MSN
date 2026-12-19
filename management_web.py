@@ -5,7 +5,7 @@ with a separate, random bearer key and an exact local origin/Host.
 """
 from concurrent.futures import CancelledError,TimeoutError
 from dataclasses import asdict
-from http.server import BaseHTTPRequestHandler,HTTPServer
+from http.server import HTTPServer
 from pathlib import Path
 import argparse
 import hmac
@@ -15,6 +15,7 @@ import signal
 import socket
 from threading import Event,Lock
 
+from local_http import LocalHTTPHandler
 from client_config import load_config
 from client_runtime import EventGap,RuntimeOperationError
 from email_adapter import _token,_fields,_integer,_unique,_reject_constant,_await,MAX_BODY
@@ -155,14 +156,7 @@ class ManagementAPI:
         return 404,{"error":"not_found"}
 
 
-class _Handler(BaseHTTPRequestHandler):
-    def setup(self):
-        self.request.settimeout(3)
-        super().setup()
-
-    def log_message(self,*_):
-        pass
-
+class _Handler(LocalHTTPHandler):
     @property
     def _origin(self):
         return "http://127.0.0.1:"+str(self.server.server_port)

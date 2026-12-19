@@ -52,6 +52,7 @@ class RuntimeRecord:
     data: tuple = field(default=(), repr=False)
     delivery: DeliveryRef | None = None
     error: str | None = None
+    telegram_grants: tuple = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -139,17 +140,21 @@ class ClientRuntime:
             records = tuple(islice((r for r in self._records if r.sequence > after), limit))
             return EventBatch(records, records[-1].sequence if records else after, self._sequence)
 
-    def _append(self, kind, connection=None, data=(), delivery=None, error=None):
+    def _append(self, kind, connection=None, data=(), delivery=None, error=None, telegram_grants=()):
         with self._lock:
             self._sequence += 1
-            self._records.append(RuntimeRecord(self._sequence, kind, connection, data, delivery, error))
+            self._records.append(RuntimeRecord(self._sequence, kind, connection, data, delivery, error, telegram_grants))
 
     def _publish(self, events):
         for event in events:
+            grants = ()
             if self._outbox is not None:
                 # Durable outcomes must not depend on an in-memory event cursor.
                 self._outbox.record_event(event)
-            self._append(event.kind, event.connection, event.data, event.delivery)
+                if event.kind == "message":
+                    ref = event.connection
+                    grants = self._outbox.telegram_receive_grants(ref.provider,ref.account,event.data[0])
+            self._append(event.kind, event.connection, event.data, event.delivery,telegram_grants=grants)
 
     def _state(self, state, connection=None, provider=None, error=None):
         with self._lock:

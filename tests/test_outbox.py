@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from connection_manager import ConnectionRef, DeliveryRef, Event
 from msnp_wire import ProtocolError
@@ -63,6 +64,20 @@ class OutboxTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             self.enqueue(dest=("selfhost", ACCOUNT, PEER))
         self.assertEqual(len(self.store.list_jobs(ACTOR)), 1)
+
+    def test_fifo_order_even_with_same_second_and_clock_rollback(self):
+        self.store.configure_email_routes([DEST])
+        self.grant()
+        with patch("outbox.uuid4") as uid, patch("outbox.time.time",side_effect=[100,100,90]):
+            uid.side_effect=[type("ID",(),{"hex":c*32})() for c in "f1a"]
+            jobs=[self.enqueue(request=f"message-{i}") for i in range(3)]
+        ids=[j.id for j in jobs]
+        self.assertEqual([j.id for j in self.store.pending_jobs(ACTOR)],ids)
+        self.assertEqual([j.id for j in self.store.pending_email(REF)],ids[:1])
+        self.store.cancel(ACTOR,ids[0])
+        self.assertEqual([j.id for j in self.store.pending_email(REF)],ids[1:2])
+        self.assertEqual([j.id for j in self.store.email_history(ACTOR,*DEST,10)],ids[::-1])
+        self.assertEqual([j.id for j in self.store.list_jobs(ACTOR)],ids[::-1])
 
     def test_revocation_cancels_pending_and_regrant_does_not_resurrect(self):
         self.grant()

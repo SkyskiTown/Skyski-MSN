@@ -16,6 +16,15 @@ def positive_id(value):
     return type(value) is int and 0 < value < 2**53
 
 
+def valid_message(text):
+    if not isinstance(text,str) or not text or len(text)>4096:
+        return False
+    try:
+        return len(text.encode("utf-16-le"))//2<=4096
+    except UnicodeError:
+        return False
+
+
 class TelegramBot:
     def __init__(self, token, expected_bot_id, *, _request=None):
         if not isinstance(token, str) or not re.fullmatch(r"[0-9]{1,20}:[A-Za-z0-9_-]{1,200}", token):
@@ -89,8 +98,7 @@ class TelegramBot:
     def send_text(self, user_id, text):
         if not self._verified:
             raise TelegramError()
-        if (not positive_id(user_id) or not isinstance(text, str) or not text
-                or len(text) > 4096 or len(text.encode("utf-16-le"))//2 > 4096):
+        if not positive_id(user_id) or not valid_message(text):
             raise ValueError("Invalid Telegram destination or message")
         result = self._call("sendMessage", {"chat_id":user_id,"text":text}, 15)
         if (not isinstance(result, dict) or not positive_id(result.get("message_id"))

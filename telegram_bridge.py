@@ -7,7 +7,7 @@ import time
 from client_runtime import EventGap, RuntimeOperationError
 from msnp_wire import text_payload, ProtocolError
 from outbox import _private_file, route
-from telegram_bot import positive_id
+from telegram_bot import positive_id, valid_message
 
 
 @dataclass(frozen=True)
@@ -203,7 +203,14 @@ class TelegramBridge:
             job = next((j for j in jobs if (j.provider,j.account,j.peer)==b.destination), None)
             if job is None:
                 continue
-            state = self.runtime.chat_state(ref,b.peer).result()
+            try:
+                state = self.runtime.chat_state(ref,b.peer).result()
+            except RuntimeOperationError as exc:
+                # A normal disconnect/provider switch can invalidate ref
+                # while this independent worker is between commands.
+                if exc.code == "not_allowed" and self.runtime.snapshot().connection != ref:
+                    return count
+                raise
             if state == "idle":
                 # A rejected invitation cannot create a hot retry loop.
                 key = b.destination
@@ -237,10 +244,23 @@ class TelegramBridge:
                 ref = record.connection
                 peer, _, body = record.data
                 b = self.by_route.get((ref.provider,ref.account,peer))
-                if b is not None and b.receive and self.runtime.snapshot().connection == ref:
-                    if self.runtime.actor_granted(b.actor(self.bot_id),*b.destination).result():
-                        contacts = self.runtime.contacts(ref).result()
-                        if any(c.account == peer and c.allowed and c.eligible for c in contacts):
+                if (b is not None and b.receive and valid_message(body)
+                        and self.runtime.snapshot().connection == ref):
+                    actor = b.actor(self.bot_id)
+                    # A grant created after the message arrived cannot expose
+                    # earlier messages. Revoke/regrant changes the version.
+                    version = dict(record.telegram_grants).get(actor)
+                    if version is not None:
+                        try:
+                            contacts = self.runtime.contacts(ref).result()
+                        except RuntimeOperationError as exc:
+                            if exc.code != "not_allowed" or self.runtime.snapshot().connection == ref:
+                                raise
+                            contacts = ()
+                        current,allowed = self.runtime.telegram_grant_view(actor,*b.destination).result()
+                        if (allowed and current==version and self.runtime.snapshot().connection==ref
+                                and any(c.account == peer and c.allowed and c.eligible for c in contacts)
+                                and (stop is None or not stop.is_set())):
                             if self.ledger.reserve(ref.generation,record.sequence,b.user_id):
                                 # A durable one-shot marker precedes Telegram
                                 # HTTP; an ambiguous response is never retried.

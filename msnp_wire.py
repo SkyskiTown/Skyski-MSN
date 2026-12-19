@@ -94,7 +94,7 @@ def encode(command, *args, payload=None):
     return line+b"\r\n"+(payload or b"")
 
 def text_payload(text):
-    if not isinstance(text,str) or not text.strip() or any(ord(c)<32 and c not in "\r\n\t" for c in text):
+    if not isinstance(text,str) or not text.strip() or any((ord(c)<32 and c not in "\r\n\t") or 127<=ord(c)<160 for c in text):
         raise ProtocolError("Empty message")
     try:
         body = text.replace("\r\n","\n").replace("\r","\n").replace("\n","\r\n").encode("utf-8")

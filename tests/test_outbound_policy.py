@@ -26,7 +26,7 @@ from unified_host import UnifiedHost,TelegramConfig
 
 class PolicyTests(unittest.TestCase):
     def test_high_risk_default_and_unicode_normalization(self):
-        for text in ("I WILL KILL YOU", "我\u200b要殺了你", "ＳＥＮＤ　ＭＥ　ＮＵＤＥＳ",
+        for text in ("I WILL KILL YOU", "I’m going to kill you", "我\u200b要殺了你", "ＳＥＮＤ　ＭＥ　ＮＵＤＥＳ",
                      "-----BEGIN PRIVATE KEY-----", "javascript:alert(0)",
                      "https://fixture:fixture@example.invalid/"):
             with self.subTest(text=text),self.assertRaises(PolicyRejected) as ctx:
@@ -132,6 +132,20 @@ class StorePolicyTests(unittest.TestCase):
                 self.assertEqual(store.status(EMAIL_ACTOR,job.id).rejection,"policy_blocked")
             with closing(DurableOutbox(path)) as store:
                 self.assertEqual(store.enqueue(EMAIL_ACTOR,*DEST,"req","new operator phrase").status,"cancelled")
+
+    def test_legacy_invalid_control_body_is_cancelled_before_reservation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"outbox.sqlite"
+            with closing(DurableOutbox(path)) as store:
+                store.grant(EMAIL_ACTOR,*DEST)
+                job=store.enqueue(EMAIL_ACTOR,*DEST,"req","fixture")
+            # Simulate a legacy release that allowed a C1 control byte.
+            with closing(sqlite3.connect(path)) as db:
+                with db:
+                    db.execute("UPDATE jobs SET body=? WHERE id=?",("hello\x85world",job.id))
+            with closing(DurableOutbox(path)) as store:
+                self.assertEqual(store.status(EMAIL_ACTOR,job.id).rejection,"policy_blocked")
+                self.assertIsNone(store.pending_body(EMAIL_ACTOR,job.id))
 
     def test_new_rejected_body_not_persisted(self):
         with tempfile.TemporaryDirectory() as tmp:

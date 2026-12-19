@@ -6,7 +6,7 @@
 
 - 同一进程、单一 ClientRuntime、单一持久化出站数据库；MSN 协议、Email 私有 HTTP 网关与 Telegram 桥接分别处理，所有 MSN socket 和出站库仍由单一 owner 线程拥有。
 - 独立工作线程防止 Telegram 长轮询阻塞 MSN 协议轮询，适配器异常停止并显示 failed，避免自动重试未知投递或回退到自建服务。Email 派发器异常停止时拒绝新增发送请求，仍保留状态查询和撤权入口。
-- 本机管理界面支持连接、断开、联系人列表、打开私人聊天、文字发送、事件/ACK、Telegram 私聊授权及撤权。连接/发送绑定当前连接代次，旧界面命令不会发送到另一个服务。Email 用户级授权继续在原 Email 管理界面执行。
+- 本机管理界面支持连接、断开、联系人列表、打开私人聊天、文字发送、事件/ACK、Telegram 私聊授权及撤权。连接/发送绑定当前连接代次，旧界面命令不会发送到另一个服务。Email 用户级授权继续在原 Email 管理界面执行。当前仅支持查看 MSN 联系人，尚未实现 MSN 服务端联系人添加、删除、屏蔽或根据绑定语句自动添加。Telegram 授权不等于 MSN 服务端联系人变更。
 - Telegram 私聊绑定须指定已经开放的 MSN 联系人，并由管理员单独授权。重新启用 Telegram 时核对配置，撤销已移除或更改的绑定（包括旧 Bot 的绑定），取消相关未派发任务；不恢复旧授权。仅关闭 Telegram 功能不主动撤销既有授权。
 - 启动默认离线，不发起 MSN 登录；只有显式启用 Telegram 时才连接 Telegram API。关闭时停止接受请求、停止适配器并等待工作线程退出，再关闭 MSN 连接和数据库。已开始的 HTTP/MSNP 写入不能撤回；网络调用超时/未获 ACK 时不得盲目重发。
 
@@ -24,7 +24,7 @@ python management_web.py --config config.json --state-dir private-data
 
 - `--enable-email`：启动同一宿主内的 Email 回环 API，默认端口 8765。设置独立且不同的 `BRIDGE_IM_GATEWAY_KEY` 与 `BRIDGE_IM_ADMIN_KEY`，不能复用 Web 管理密钥，也必须遵循原 Email/Console 密钥隔离要求。参见 [EMAIL.md](EMAIL.md)。
 - `--telegram-config telegram.json`：显式启用 Telegram 轮询。参考 `telegram.example.json`，修改绑定使其与实际配置联系人一致，在私有环境设置 `TELEGRAM_BOT_TOKEN`。配置文件不允许 Token 字段。启动宿主后，在管理页面刷新 Telegram 授权列表并独立授权；真实 Bot/真实 MSN 组合联调仍待完成。
-- 可通过 `--management-port` / `--email-port` 修改端口；接口仍只监听 IPv4 127.0.0.1。
+- 可通过 `--management-port` / `--email-port` 修改端口；接口仍只监听 IPv4 127.0.0.1。每个 HTTP 连接有 12 秒总网络读写截止时间（另有 3 秒 socket 空闲超时）；超时关闭客户端 socket，不代表已交给运行时的操作被撤销。
 - 按 Ctrl+C 正常停止。Linux SIGTERM 同样执行关闭流程。不在关闭完成前强制杀死进程，也不并行启动旧 Email 独立适配器或另一实例使用同一数据库。
 
 本机 Web 管理在 Windows 也可以用普通浏览器运行；**尚未提供独立 Windows 桌面程序、安装包与后台开机服务。**

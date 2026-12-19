@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import socket
 from pathlib import Path
 import tempfile
 from threading import Event,Thread
@@ -139,6 +140,34 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(w.post("/api/connect",{"provider":"escargot","password":"fixture","confirm_legacy_tcp":True})[0],400)
         self.assertEqual(w.post("/api/connect",{"provider":"crosstalk","password":"fixture","confirm_legacy_tcp":False})[0],400)
         self.assertFalse(self.clients)
+
+    def test_loopback_slow_headers_and_body_have_absolute_deadline(self):
+        # Single synthetic request at a time, exclusively local; no load test.
+        h,w=self.host(True,False)
+        with patch("local_http.LocalHTTPHandler.request_deadline",0.6):
+            for port,headers in [
+                (w.server.server_port, b"GET /healthz HTTP/1.1\r\nHost: "),
+                (h.email_address[1], ("POST /v1/im/contacts HTTP/1.1\r\nHost: 127.0.0.1:"+str(h.email_address[1])+
+                    "\r\nAuthorization: Bearer "+GATEWAY+"\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n").encode()),
+            ]:
+                with self.subTest(port=port), socket.create_connection(("127.0.0.1",port),timeout=2) as client:
+                    client.sendall(headers)
+                    deadline=time.monotonic()+1.8
+                    # Keep sending before the original 3-second inactivity deadline.
+                    while time.monotonic()<deadline:
+                        try:
+                            client.sendall(b" ")
+                        except OSError:
+                            break
+                        time.sleep(0.1)
+                    client.settimeout(0.5)
+                    try:
+                        data=client.recv(1)
+                    except (ConnectionResetError,ConnectionAbortedError):
+                        data=b""
+                    self.assertEqual(data,b"")
+            self.assertEqual(w.request("/healthz")[0],200)
+            self.assertEqual(self.email(h,"/v1/im/contacts",{"actor":EMAIL_ACTOR})[0],200)
 
     def test_connect_is_one_attempt_and_stale_ref_rejected(self):
         self.gate=Event()

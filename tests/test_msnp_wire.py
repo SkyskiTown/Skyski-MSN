@@ -32,6 +32,12 @@ class WireTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             text_payload("你"*500)
 
+    def test_control_character_validation_symmetric(self):
+        for control in ("\x00","\x7f","\x85","\x9f"):
+            with self.subTest(control=repr(control)), self.assertRaises(ProtocolError):
+                text_payload("Hello"+control+"world")
+        self.assertEqual(read_text(Frame("MSG",(),text_payload("Hello\tworld"))),"Hello\tworld")
+
     def test_incomplete_and_nontext(self):
         d=Decoder()
         d.feed(b"MSG a b 4\r\nxx")

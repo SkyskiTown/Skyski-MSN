@@ -7,7 +7,7 @@ import argparse
 from concurrent.futures import CancelledError, TimeoutError
 from datetime import datetime, timezone
 import hmac
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import HTTPServer
 import json
 import os
 import re
@@ -16,6 +16,7 @@ from threading import Thread
 import time
 from uuid import uuid4
 
+from local_http import LocalHTTPHandler
 from client_config import load_config
 from client_runtime import ClientRuntime, RuntimeOperationError
 from msnp_roster import address
@@ -187,16 +188,7 @@ class EmailAPI:
         return 404,{"error":"not found"}
 
 
-class _Handler(BaseHTTPRequestHandler):
-    # A dedicated serialized private HTTP server, bounded reads and no
-    # access logging (headers, body and untrusted path are never logged).
-    def setup(self):
-        self.request.settimeout(3)
-        super().setup()
-
-    def log_message(self,*_):
-        pass
-
+class _Handler(LocalHTTPHandler):
     def _reply(self,status,data):
         raw = json.dumps(data,ensure_ascii=False,separators=(",",":")).encode("utf-8")
         self.close_connection = True

@@ -154,7 +154,7 @@ class DurableOutbox:
                 # Cancel without network access, before starting any adapter.
                 for row in db.execute("SELECT id,body FROM jobs WHERE status='pending'").fetchall():
                     try:
-                        self._policy.check(row["body"])
+                        self._check_queued(row["body"])
                     except PolicyRejected as exc:
                         self._reject_pending(db,row["id"],exc.code)
         except BaseException:
@@ -173,6 +173,13 @@ class DurableOutbox:
             if self._db.in_transaction:
                 self._db.execute("ROLLBACK")
             raise
+
+    def _check_queued(self, body):
+        try:
+            text_payload(body)
+        except ProtocolError:
+            raise PolicyRejected() from None
+        self._policy.check(body)
 
     @staticmethod
     def _recover(db):
@@ -308,6 +315,15 @@ class DurableOutbox:
             row = self._grant(db,actor,destination)
             return self._version(db,actor), bool(row and row["enabled"])
 
+    def telegram_receive_grants(self, provider, account, peer):
+        """Capture active grant versions for this incoming route, not text."""
+        destination = route(provider, account, peer)
+        with self._tx() as db:
+            return tuple(tuple(row) for row in db.execute(
+                """SELECT g.actor,coalesce(v.version,0) FROM grants g LEFT JOIN actor_versions v USING(actor)
+                   WHERE g.actor LIKE 'telegram:%' AND g.enabled=1
+                   AND g.provider=? AND g.account=? AND g.peer=?""", destination))
+
     def email_snapshot(self):
         with self._tx() as db:
             return self._revision(db), tuple(tuple(row) for row in db.execute(
@@ -364,7 +380,7 @@ class DurableOutbox:
                 raise PermissionError("No independent MSN grant")
             return tuple(self._view(row) for row in db.execute("""SELECT * FROM jobs
                 WHERE actor=? AND provider=? AND account=? AND peer=?
-                ORDER BY created_at DESC,id DESC LIMIT ?""", (actor, *destination, limit)))
+                ORDER BY rowid DESC LIMIT ?""", (actor, *destination, limit)))
 
     def pending_email(self, ref):
         if not isinstance(ref, ConnectionRef):
@@ -373,10 +389,10 @@ class DurableOutbox:
             # Select one oldest job per peer, avoiding head-of-line blocking
             # behind an unavailable contact or another service's jobs.
             return tuple(self._view(row) for row in db.execute("""SELECT * FROM (
-              SELECT j.*,row_number() OVER(PARTITION BY j.peer ORDER BY j.created_at,j.id) AS n
+              SELECT j.*,j.rowid AS insertion_order,row_number() OVER(PARTITION BY j.peer ORDER BY j.rowid) AS n
               FROM jobs j JOIN email_routes r USING(provider,account,peer)
               WHERE j.actor LIKE 'email:%' AND j.status='pending' AND j.provider=? AND j.account=?
-            ) WHERE n=1 ORDER BY created_at,id""", (ref.provider,ref.account)))
+            ) WHERE n=1 ORDER BY insertion_order""", (ref.provider,ref.account)))
 
     def granted(self, actor, provider, account, peer):
         actor, destination = actor_id(actor), route(provider, account, peer)
@@ -389,7 +405,7 @@ class DurableOutbox:
             raise ValueError("Invalid job list limit")
         with self._tx() as db:
             return tuple(self._view(row) for row in db.execute(
-                "SELECT * FROM jobs WHERE actor=? AND status='pending' ORDER BY created_at,id LIMIT ?",
+                "SELECT * FROM jobs WHERE actor=? AND status='pending' ORDER BY rowid LIMIT ?",
                 (actor_id(actor), limit)))
 
     def revoke(self, actor, provider, account, peer):
@@ -447,7 +463,7 @@ class DurableOutbox:
             raise ValueError("Invalid job list limit")
         with self._tx() as db:
             return tuple(self._view(row) for row in db.execute(
-                "SELECT * FROM jobs WHERE actor=? ORDER BY created_at DESC,id DESC LIMIT ?",
+                "SELECT * FROM jobs WHERE actor=? ORDER BY rowid DESC LIMIT ?",
                 (actor_id(actor), limit)))
 
     def cancel(self, actor, job_id):
@@ -478,7 +494,7 @@ class DurableOutbox:
             if row["status"]!="pending":
                 return None
             try:
-                self._policy.check(row["body"])
+                self._check_queued(row["body"])
             except PolicyRejected as exc:
                 self._reject_pending(db,job_id,exc.code)
                 return None
@@ -505,7 +521,7 @@ class DurableOutbox:
                            (int(time.time()), job_id))
                 return None
             try:
-                self._policy.check(row["body"])
+                self._check_queued(row["body"])
             except PolicyRejected as exc:
                 self._reject_pending(db,job_id,exc.code)
                 return None
