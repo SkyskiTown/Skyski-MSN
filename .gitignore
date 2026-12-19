@@ -10,3 +10,7 @@ config/settings_local.py
 *.sqlite*
 *.db
 *.log
+
+# Personal account and address configuration (never store credentials).
+config.json
+*.local.json

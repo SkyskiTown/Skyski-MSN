@@ -162,6 +162,9 @@ class ConnectionManager:
                 self._finish(ref, client.last_close_events)
             raise
 
+    def contacts(self, ref):
+        return self._require(ref).contacts()
+
     def open_chat(self, ref, peer):
         client = self._require(ref)
         try:

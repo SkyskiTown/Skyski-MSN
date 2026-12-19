@@ -9,11 +9,13 @@
 3. 接入 Telegram 双向桥接及 Skyski Suite 的 Email / Console；MSN 授权独立于邮箱权限，管理员明确选择开放对象。验证投递、去重、权限撤销和断线恢复。
 4. 完成 Windows 图形管理和 Linux Docker/Web 管理，界面风格与现有 Email 项目协调。通过完整安全审查、跨平台实机、集成及真实服务功能回归后，才发布正式版本。
 
-## 当前进度：共用客户端与连接管理
+## 当前进度：共用客户端、连接管理与后台运行
 
 - `msn_client.py`：共用 MSNP8/9 客户端，实现派发/通知/聊天连接、联系人同步、显式允许的私人会话、纯文本消息与确认事件。
 - `crosstalk.py`：首选公共服务的兼容入口；`service_profile.py` 固定 CrossTalk 候选端点、独立配置备用服务的地址及端口。
 - `connection_manager.py`：同一时刻只连接明确选择的一个服务，切换和重新登录使用全新连接标识及单独输入的凭据。旧连接指令无法路由至新连接；未知投递不自动发送第二次。
+- `client_runtime.py`：由单一后台线程管理协议连接，提供线程安全的命令、联系人视图、状态及事件接口；启动本身不会连接服务。
+- `client_config.py` 与 `msn_console.py`：无密码配置与本地交互式诊断入口，用于后续经许可的真实服务普通功能联调；没有 Web 监听或默认登录。
 - `passport_twn.py`：明确指定 HTTPS 认证地址，证书和主机名验证、不跟随认证重定向。
 - `msnp_*.py`：协议编解码和传输，按服务和端口角色核验跳转地址，CrossTalk 不允许连接私有 IP。
 - `tests/`：独立协议帧、局部套接字、故障注入、权限及服务切换回归，无需容器、数据库、真实账户或公共服务。
@@ -21,7 +23,7 @@
 
 **当前仅完成离线协议和管理核心验证。** 自建备用服务端本身、真实 CrossTalk 账户联调、Telegram、Email/Console、Windows GUI 及 Linux Docker/Web 尚未完成验收；不能作为生产版使用。
 
-调用示例及边界见 [共用客户端架构](docs/CLIENT-ARCHITECTURE.md)，历史协议审查见 [直接客户端审查](docs/DIRECT-CLIENT-AUDIT.md)。
+调用示例及边界见 [共用客户端架构](docs/CLIENT-ARCHITECTURE.md)、[后台运行及本地联调](docs/RUNTIME.md)，历史协议审查见 [直接客户端审查](docs/DIRECT-CLIENT-AUDIT.md)。
 
 ## 离线回归
 
@@ -32,6 +34,7 @@ git clone https://github.com/SkyskiTown/Skyski-MSN.git
 cd Skyski-MSN
 git switch develop
 python -m unittest discover -s tests -v
+python msn_console.py --config config.example.json --check-config
 ```
 
 **这不是生产部署教程。** 不应在 CI 中输入真实凭据或连接公共服务。

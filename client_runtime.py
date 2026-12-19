@@ -1,0 +1,355 @@
+"""Thread-safe command/event adapter for the trusted MSN control layer.
+
+One worker owns the connection manager and all protocol sockets. Starting the
+worker does not log in, listen on a port, or launch a server. Only explicit
+commands cause network activity. Events are bounded, in memory, and replayable
+by cursor until evicted. This layer is not a Web authentication boundary or a
+durable message queue.
+"""
+from collections import deque
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from queue import Empty, Full, Queue
+from itertools import islice
+from math import isfinite
+from threading import Event as Signal, Lock, Thread, current_thread
+
+from connection_manager import AccountConfig, ConnectionManager, ConnectionRef, DeliveryRef
+from msnp_roster import address
+from msnp_wire import ProtocolError, text_payload
+from passport_twn import TicketError
+
+
+class RuntimeOperationError(RuntimeError):
+    """Fixed error code, no raw exception, header, credential, or message."""
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class EventGap(RuntimeError):
+    def __init__(self, oldest, latest):
+        super().__init__("Event history expired; resynchronize explicitly")
+        self.oldest = oldest
+        self.latest = latest
+
+
+@dataclass(frozen=True)
+class RuntimeSnapshot:
+    state: str
+    connection: ConnectionRef | None = None
+    connecting_provider: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class RuntimeRecord:
+    sequence: int
+    kind: str
+    connection: ConnectionRef | None = None
+    data: tuple = field(default=(), repr=False)
+    delivery: DeliveryRef | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class EventBatch:
+    records: tuple[RuntimeRecord, ...] = field(repr=False)
+    cursor: int
+    latest: int
+
+
+@dataclass
+class _Command:
+    name: str
+    args: tuple = field(repr=False)
+    future: Future = field(repr=False)
+
+
+def _error_code(exc):
+    if isinstance(exc, TicketError):
+        return "authentication_failed"
+    if isinstance(exc, PermissionError):
+        return "not_allowed"
+    if isinstance(exc, ProtocolError):
+        return "protocol_error"
+    if isinstance(exc, OSError):
+        return "network_error"
+    if isinstance(exc, ValueError):
+        return "invalid_input"
+    return "internal_error"
+
+
+class ClientRuntime:
+    """Start once; shut down explicitly. Methods submit work, returning Futures.
+
+    Call Future.result() only outside the worker. Cancellation is possible
+    before work starts; a local wait timeout is NOT cancellation or proof
+    that a network operation failed. A running login may take time to finish
+    on shutdown; never claim it has stopped until the worker has exited.
+    """
+
+    def __init__(self, primary, backup=None, *, command_capacity=64, event_capacity=2048,
+                 _manager_factory=ConnectionManager):
+        if not isinstance(primary, AccountConfig) or primary.profile.provider != "crosstalk":
+            raise ValueError("Primary CrossTalk account required")
+        if backup is not None and (not isinstance(backup, AccountConfig)
+                                   or backup.profile.provider != "selfhost"):
+            raise ValueError("Invalid self-host backup")
+        if type(command_capacity) is not int or not 1 <= command_capacity <= 256:
+            raise ValueError("Invalid command capacity")
+        if type(event_capacity) is not int or not 1 <= event_capacity <= 65536:
+            raise ValueError("Invalid event capacity")
+        self._primary, self._backup = primary, backup
+        self._factory = _manager_factory
+        self._commands = Queue(command_capacity)
+        self._records = deque(maxlen=event_capacity)
+        self._sequence = 0
+        self._lock = Lock()
+        self._stop = Signal()
+        self._thread = None
+        self._snapshot = RuntimeSnapshot("new")
+
+    def snapshot(self):
+        with self._lock:
+            return self._snapshot
+
+    def events(self, after=0, limit=100):
+        """Return records after a cursor, or fail explicitly if history expired."""
+        if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Invalid event cursor or limit")
+        with self._lock:
+            if after > self._sequence:
+                raise ValueError("Cursor is ahead of runtime")
+            oldest = self._records[0].sequence if self._records else self._sequence + 1
+            if after < oldest - 1:
+                raise EventGap(oldest, self._sequence)
+            records = tuple(islice((r for r in self._records if r.sequence > after), limit))
+            return EventBatch(records, records[-1].sequence if records else after, self._sequence)
+
+    def _append(self, kind, connection=None, data=(), delivery=None, error=None):
+        with self._lock:
+            self._sequence += 1
+            self._records.append(RuntimeRecord(self._sequence, kind, connection, data, delivery, error))
+
+    def _publish(self, events):
+        for event in events:
+            self._append(event.kind, event.connection, event.data, event.delivery)
+
+    def _state(self, state, connection=None, provider=None, error=None):
+        with self._lock:
+            if self._stop.is_set() and state != "stopped":
+                state, provider = "stopping", None
+            self._snapshot = RuntimeSnapshot(state, connection, provider, error)
+
+    def _sync(self, manager, error=None):
+        state = "offline" if manager.active is None else "online" if manager.online else "synchronizing"
+        self._state(state, manager.active, error=error)
+
+    def start(self):
+        with self._lock:
+            if self._snapshot.state != "new":
+                raise RuntimeOperationError("already_started")
+            self._snapshot = RuntimeSnapshot("starting")
+            self._thread = Thread(target=self._run, name="Skyski-MSN-owner", daemon=True)
+            try:
+                self._thread.start()
+            except BaseException:
+                self._thread = None
+                self._stop.set()
+                self._snapshot = RuntimeSnapshot("stopped", error="internal_error")
+                raise
+        return self
+
+    def _submit(self, name, *args):
+        future = Future()
+        with self._lock:
+            if self._thread is None or self._stop.is_set() or self._snapshot.state == "stopped":
+                raise RuntimeOperationError("runtime_closed")
+            try:
+                self._commands.put_nowait(_Command(name, args, future))
+            except Full:
+                raise RuntimeOperationError("runtime_busy") from None
+        return future
+
+    def connect(self, provider, *, password, allow_legacy_tcp=False):
+        if provider not in ("crosstalk", "selfhost"):
+            raise ValueError("Invalid provider")
+        if not isinstance(password, str) or not password or len(password) > 1024:
+            raise ValueError("Invalid password")
+        if allow_legacy_tcp is not True:
+            raise PermissionError("Legacy TCP must be explicitly enabled")
+        return self._submit("connect", provider, password)
+
+    @staticmethod
+    def _ref(ref):
+        if not isinstance(ref, ConnectionRef):
+            raise ValueError("Connection reference required")
+        return ref
+
+    def contacts(self, ref):
+        return self._submit("contacts", self._ref(ref))
+
+    def open_chat(self, ref, peer):
+        return self._submit("open_chat", self._ref(ref), address(peer))
+
+    def send_text(self, ref, peer, text):
+        # Reject oversized or malformed bodies before storing them in a queue.
+        # The protocol layer validates again before transmission.
+        if not isinstance(text, str) or len(text) > 1200:
+            raise ValueError("Invalid or oversized message")
+        text_payload(text)
+        return self._submit("send_text", self._ref(ref), address(peer), text)
+
+    def set_allowed_peers(self, ref, peers):
+        if isinstance(peers, (str, bytes)):
+            raise ValueError("A collection of peers is required")
+        bounded = set()
+        for n, peer in enumerate(peers):
+            if n >= 10000:
+                raise ValueError("Too many contact grants")
+            bounded.add(address(peer))
+        return self._submit("set_allowed_peers", self._ref(ref), frozenset(bounded))
+
+    def disconnect(self, ref):
+        return self._submit("disconnect", self._ref(ref))
+
+    def _execute(self, manager, cmd):
+        name, args = cmd.name, cmd.args
+        previous = manager.active
+        if name == "connect" and previous is None:
+            self._state("connecting", provider=args[0])
+        try:
+            if name == "connect":
+                result = manager.connect(args[0], password=args[1], allow_legacy_tcp=True)
+                self._append("connected", result)
+            elif name == "send_text":
+                result, events = manager.send_text(*args)
+                self._publish(events)
+            elif name in ("disconnect", "set_allowed_peers"):
+                self._publish(getattr(manager, name)(*args))
+                result = None
+            elif name in ("contacts", "open_chat"):
+                result = getattr(manager, name)(*args)
+            else:
+                raise RuntimeError("Unknown internal command")
+        except Exception as exc:
+            code = _error_code(exc)
+            if previous is not None and manager.active is None:
+                self._publish(manager.last_events)
+            self._append("operation_failed", previous, (args[0],) if name == "connect" else (), error=code)
+            self._sync(manager, code)
+            cmd.future.set_exception(RuntimeOperationError(code))
+            return code != "internal_error"
+        self._sync(manager)
+        cmd.future.set_result(result)
+        return True
+
+    def _poll(self, manager):
+        ref = manager.active
+        if ref is None:
+            return True
+        try:
+            self._publish(manager.poll(ref, timeout=0.05))
+            # Preserve the prior failure code until a successful explicit
+            # operation changes it; background polls should not erase it.
+            self._sync(manager, self.snapshot().error)
+            return True
+        except Exception as exc:
+            code = _error_code(exc)
+            if manager.active is None:
+                self._publish(manager.last_events)
+            elif manager.active == ref:
+                # Even an unexpected poll failure must not leave stale grants
+                # or a hot failure loop active.
+                self._publish(manager.disconnect(ref))
+            self._append("connection_failed", ref, error=code)
+            self._sync(manager, code)
+            return code != "internal_error"
+
+    def _run(self):
+        manager = None
+        fatal = None
+        try:
+            manager = self._factory(self._primary, self._backup)
+            self._sync(manager)
+            while not self._stop.is_set():
+                try:
+                    cmd = self._commands.get(timeout=0.05)
+                except Empty:
+                    cmd = None
+                if cmd is not None:
+                    try:
+                        # Claim a command atomically against shutdown. Once
+                        # running it cannot be cancelled by queue shutdown.
+                        with self._lock:
+                            stopping = self._stop.is_set()
+                            running = not stopping and cmd.future.set_running_or_notify_cancel()
+                        if stopping:
+                            cmd.future.cancel()
+                        elif running:
+                            if not self._execute(manager, cmd):
+                                fatal = "internal_error"
+                                break
+                    except BaseException:
+                        if not cmd.future.done():
+                            cmd.future.set_exception(RuntimeOperationError("internal_error"))
+                        raise
+                    finally:
+                        # Drop queued argument references promptly; Python
+                        # strings cannot be guaranteed erased from memory.
+                        cmd.args = ()
+                # Interleave polling with commands, even when the queue is busy.
+                if not self._stop.is_set() and not self._poll(manager):
+                    fatal = "internal_error"
+                    break
+        except BaseException:
+            fatal = "internal_error"
+        finally:
+            with self._lock:
+                self._stop.set()
+            self._state("stopping", manager.active if manager else None, error=fatal)
+            if manager is not None and manager.active is not None:
+                try:
+                    self._publish(manager.disconnect(manager.active))
+                except BaseException:
+                    fatal = "internal_error"
+            while True:
+                try:
+                    cmd = self._commands.get_nowait()
+                except Empty:
+                    break
+                cmd.args = ()
+                cmd.future.cancel()
+            if fatal:
+                self._append("runtime_failed", error=fatal)
+            self._state("stopped", error=fatal)
+
+    def shutdown(self, timeout=10):
+        """Stop accepting commands, cancel queued work, disconnect, join worker.
+
+        A timeout leaves the runtime stopping. Call again to await completion;
+        never submit the operation again based only on a timeout.
+        """
+        if timeout is not None and (not isinstance(timeout, (float, int)) or not isfinite(timeout) or not 0 <= timeout <= 180):
+            raise ValueError("Invalid shutdown timeout")
+        with self._lock:
+            thread = self._thread
+            if current_thread() is thread:
+                raise RuntimeOperationError("cannot_join_owner")
+            self._stop.set()
+            if thread is None:
+                self._snapshot = RuntimeSnapshot("stopped")
+                return
+            if self._snapshot.state != "stopped":
+                prior = self._snapshot
+                self._snapshot = RuntimeSnapshot("stopping", prior.connection, error=prior.error)
+        thread.join(timeout)
+        if thread.is_alive():
+            raise TimeoutError("Runtime still stopping")
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *_):
+        self.shutdown()

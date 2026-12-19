@@ -24,6 +24,15 @@ def _resolve(host):
     return {r[4][0] for r in records}
 
 
+@dataclass(frozen=True)
+class ContactView:
+    account: str
+    nickname: str
+    presence: str
+    allowed: bool
+    eligible: bool
+
+
 @dataclass
 class _Chat:
     connection: WireConnection
@@ -116,6 +125,15 @@ class MsnClient:
     @property
     def online(self):
         return self.ns is not None and self.roster.state == "online"
+
+    def contacts(self):
+        """Immutable local view; a partially synchronized roster is not usable."""
+        if not self.online:
+            raise ProtocolError("Contact snapshot not synchronized")
+        return tuple(ContactView(c.account, c.nickname, c.presence,
+                                 c.account in self._allowed,
+                                 c.eligible and c.account in self._allowed)
+                     for c in sorted(self.roster.contacts.values(), key=lambda c: c.account))
 
     def set_allowed_peers(self, peers):
         """Explicit local authorization, independent of server contact flags."""

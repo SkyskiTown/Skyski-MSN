@@ -14,6 +14,8 @@
 ```text
 Windows GUI / Linux Web / Telegram / Email (planned)
                     |
+               ClientRuntime
+                    |
             ConnectionManager
                     |
                MsnClient
@@ -50,7 +52,7 @@ manager = ConnectionManager(primary, backup)
 assert manager.active is None
 ```
 
-备用配置可省略。编程接口由可信的单一所有者线程调用；Web/GUI 必须先完成用户身份认证、管理员角色与命令序列化。连接引用是路由隔离标识，不是用户授权凭证。此代码尚未实现 Web 会话、Email 用户级授权或长期凭据存储。
+备用配置可省略。后续适配层使用 [ClientRuntime](RUNTIME.md)，由它创建单一所有者线程并序列化命令；直接使用 ConnectionManager 仍须由可信的单一所有者线程调用。Web/GUI 必须先完成用户身份认证及管理员角色校验。连接引用是路由隔离标识，不是用户授权凭证。此代码尚未实现 Web 会话、Email 用户级授权或长期凭据存储。
 
 ## 连接、发送和退出契约
 

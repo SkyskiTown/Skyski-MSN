@@ -1,0 +1,7 @@
+{
+  "crosstalk": {
+    "account": "your-test-account@example.invalid",
+    "confirmed_auth_endpoint": "https://ctas.login.ugnet.xyz/login2.srf",
+    "allowed_peers": []
+  }
+}
