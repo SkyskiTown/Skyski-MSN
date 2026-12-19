@@ -17,7 +17,10 @@ class AuditTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         git(self.root, "init")
-        (self.root / "sample.py").write_text("from brutus import Brutus\n", encoding="utf-8")
+        # Exact Git blob audit is deliberately byte-for-byte. Avoid Windows
+        # host Git settings and Python text-mode newline conversion in fixtures.
+        git(self.root, "config", "core.autocrlf", "false")
+        (self.root / "sample.py").write_bytes(b"from brutus import Brutus\n")
         git(self.root, "add", ".")
         git(self.root, "-c", "user.name=Local Test", "-c", "user.email=local@example.invalid", "commit", "-m", "synthetic test")
         self.manifest = {
@@ -52,6 +55,11 @@ class AuditTests(unittest.TestCase):
 
     def test_modified_file(self):
         (self.root / "sample.py").write_text("pass\n")
+        with self.assertRaises(AuditError):
+            audit(self.root, self.manifest)
+
+    def test_changed_line_endings_rejected(self):
+        (self.root / "sample.py").write_bytes(b"from brutus import Brutus\r\n")
         with self.assertRaises(AuditError):
             audit(self.root, self.manifest)
 

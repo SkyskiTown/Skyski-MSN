@@ -33,3 +33,7 @@
 ## 真实服务验收门槛
 
 确认官方连接与允许使用第三方客户端的规则；经批准在专用测试账户正常登录、两个方向发送与接收、退出及单次再次登录。再验证实际联系人状态、账号被拒绝不会触发循环、消息失败不会重复发送。其后逐个审查旧 Bridge、Telegram、Escargot、Email/Console、Windows GUI、Docker/Web 管理。当前未通过这些线上/集成验收，不发布生产版本。
+
+## 跨平台首次 CI 修复
+
+[首次直接客户端 CI 50432678186](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50432678186)：两个 Linux 任务通过，两个 Windows 任务失败。日志中的 test_valid 发生 Blob mismatch: sample.py：Windows 测试夹具由文本模式写入 CRLF，而 Git 转换为 LF。修复夹具使用二进制写入与独立 Git 配置，并新增换行不一致拒绝测试。没有放宽原始 Git blob 核验，也没有排除 Windows 测试。
