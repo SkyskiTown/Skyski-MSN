@@ -1,0 +1,12 @@
+{
+  "bot_id": 12345,
+  "bindings": [
+    {
+      "user_id": 98765,
+      "provider": "crosstalk",
+      "account": "your-test-account@example.invalid",
+      "peer": "friend@example.invalid",
+      "receive": false
+    }
+  ]
+}

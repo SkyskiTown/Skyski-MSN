@@ -255,6 +255,44 @@ class DurableOutbox:
                     self._revoke_write(db, actor, destination)
                     self._bump(db, actor)
 
+    def configure_telegram_bindings(self, bindings):
+        """One configured bot per unified host. Revoke removed/moved bindings
+        before starting its worker. Disabled adapter leaves grants unchanged."""
+        allowed = set()
+        for actor,provider,account,peer in bindings:
+            actor = actor_id(actor)
+            if not re.fullmatch(r"telegram:[1-9][0-9]*\.[1-9][0-9]*",actor):
+                raise ValueError("Invalid Telegram binding actor")
+            allowed.add((actor,*route(provider,account,peer)))
+        with self._tx() as db:
+            rows = db.execute("""SELECT actor,provider,account,peer FROM grants
+                                 WHERE actor LIKE 'telegram:%' AND enabled=1""").fetchall()
+            for row in rows:
+                actor,*destination = row
+                if tuple(row) not in allowed:
+                    self._revoke_write(db,actor,destination)
+                    self._bump(db,actor)
+
+    def telegram_grant(self, actor, provider, account, peer, allowed, version):
+        actor,destination = actor_id(actor),route(provider,account,peer)
+        if (not re.fullmatch(r"telegram:[1-9][0-9]*\.[1-9][0-9]*",actor) or
+                type(allowed) is not bool or type(version) is not int or not 0<=version<=2**53-1):
+            raise ValueError("Invalid Telegram grant")
+        with self._tx() as db:
+            if self._version(db,actor)!=version:
+                raise RevisionConflict("Authorization state changed")
+            if allowed:
+                self._grant_write(db,actor,destination)
+            else:
+                self._revoke_write(db,actor,destination)
+            self._bump(db,actor)
+
+    def telegram_grant_view(self, actor, provider, account, peer):
+        actor,destination = actor_id(actor),route(provider,account,peer)
+        with self._tx() as db:
+            row = self._grant(db,actor,destination)
+            return self._version(db,actor), bool(row and row["enabled"])
+
     def email_snapshot(self):
         with self._tx() as db:
             return self._revision(db), tuple(tuple(row) for row in db.execute(

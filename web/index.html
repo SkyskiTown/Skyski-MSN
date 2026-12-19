@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skyski MSN</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header><div class="brand"><span class="logo">S</span><h1>Skyski MSN</h1></div><span id="state" role="status">未解锁</span></header>
+<main>
+<section id="unlock">
+<h2>所有者管理</h2>
+<form id="unlock-form"><label for="key">管理密钥</label><div class="line"><input id="key" type="password" autocomplete="off" required><button>解锁</button></div></form>
+<p class="hint">仅供本机管理，远程访问请使用安全的本地隧道。</p>
+</section>
+<div id="workspace" hidden>
+<nav aria-label="管理"><button id="refresh" type="button">刷新</button><button id="lock" type="button">锁定界面</button><span id="feedback" role="status"></span></nav>
+<div class="columns">
+<section>
+<h2>连接</h2>
+<form id="connection"><label for="service">MSN 服务</label><select id="service"></select><p id="endpoint" class="hint"></p><p class="hint">CrossTalk 认证端点尚未完成真实服务核验；确认前不要输入真实密码。</p>
+<label for="password">MSN 密码</label><input id="password" type="password" autocomplete="off" required>
+<label class="check"><input type="checkbox" id="consent" required>已确认服务端和授权，并接受旧版 MSNP TCP 未加密的风险</label>
+<div class="line"><button id="connect">连接</button><button id="disconnect" type="button" class="secondary">断开</button></div></form>
+<h2>桥接状态</h2><dl id="adapters"></dl>
+</section>
+<section>
+<h2>联系人</h2><div id="contacts"></div>
+<h2>私人消息</h2><form id="message"><label for="peer">联系人地址</label><input id="peer" type="text" required autocomplete="off">
+<button id="open" type="button" class="secondary">打开会话</button>
+<label for="body">消息</label><textarea id="body" required rows="3" maxlength="1200"></textarea><button id="send">发送</button></form>
+</section>
+</div>
+<section><div class="section-top"><h2>Telegram 授权</h2><button type="button" class="secondary" id="bindings-refresh">刷新授权</button></div><div id="bindings"></div></section>
+<section><div class="section-top"><h2>运行事件与消息</h2><button id="resync" type="button" class="secondary" hidden>从保留事件重新同步</button></div><div id="events" role="log" aria-label="运行事件"></div></section>
+</div>
+</main>
+</body></html>

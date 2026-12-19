@@ -254,6 +254,20 @@ class ClientRuntime:
     def revoke_actor(self, actor, provider, account, peer):
         return self._outbox_submit("revoke", actor_id(actor), *self._route(provider, account, peer))
 
+    def configure_telegram_bindings(self, bindings):
+        normalized = tuple((actor_id(actor),*self._route(provider,account,peer))
+                           for actor,provider,account,peer in bindings)
+        if len(normalized)>100:
+            raise ValueError("Too many Telegram bindings")
+        return self._outbox_submit("configure_telegram_bindings", normalized)
+
+    def telegram_grant(self, actor, provider, account, peer, allowed, version):
+        return self._outbox_submit("telegram_grant",actor_id(actor),*self._route(provider,account,peer),
+                                   allowed,version)
+
+    def telegram_grant_view(self, actor, provider, account, peer):
+        return self._outbox_submit("telegram_grant_view",actor_id(actor),*self._route(provider,account,peer))
+
     def email_snapshot(self):
         return self._outbox_submit("email_snapshot")
 
@@ -366,7 +380,8 @@ class ClientRuntime:
                 result = getattr(manager, name)(*args)
             elif name in ("grant", "granted", "revoke", "enqueue", "status", "list_jobs", "pending_jobs", "cancel",
                           "email_snapshot", "grant_version", "email_grant", "revoke_all",
-                          "email_contacts", "email_history", "email_enqueue", "pending_email"):
+                          "email_contacts", "email_history", "email_enqueue", "pending_email",
+                          "configure_telegram_bindings", "telegram_grant", "telegram_grant_view"):
                 result = getattr(self._outbox, name)(*args)
             elif name == "open_job_chat":
                 result = self._open_job_chat(manager, *args)

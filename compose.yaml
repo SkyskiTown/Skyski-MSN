@@ -1,0 +1,31 @@
+# Debian/Linux only: private IPv4 loopback shared with same-host Email.
+services:
+  msn:
+    build: .
+    network_mode: host
+    user: "${SKYSKI_UID:-10001}:${SKYSKI_GID:-10001}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - --config
+      - /config/config.json
+      - --state-dir
+      - /data
+    environment:
+      SKYSKI_MSN_ADMIN_KEY: "${SKYSKI_MSN_ADMIN_KEY:?Set a distinct private management key}"
+      BRIDGE_IM_GATEWAY_KEY: "${BRIDGE_IM_GATEWAY_KEY:-}"
+      BRIDGE_IM_ADMIN_KEY: "${BRIDGE_IM_ADMIN_KEY:-}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+    volumes:
+      - ./config:/config:ro
+      - ./data:/data
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8776/healthz',timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

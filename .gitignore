@@ -14,3 +14,8 @@ config/settings_local.py
 # Personal account and address configuration (never store credentials).
 config.json
 *.local.json
+
+# Local deployment state, config and credentials
+/data/
+/config/
+/telegram.json

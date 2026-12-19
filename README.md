@@ -9,7 +9,7 @@
 3. 接入 Telegram 双向桥接及 Skyski Suite 的 Email / Console；MSN 授权独立于邮箱权限，管理员明确选择开放对象。验证投递、去重、权限撤销和断线恢复。
 4. 完成 Windows 图形管理和 Linux Docker/Web 管理，界面风格与现有 Email 项目协调。通过完整安全审查、跨平台实机、集成及真实服务功能回归后，才发布正式版本。
 
-## 当前进度：共用客户端、持久化投递、Telegram 与 Email 适配
+## 当前进度：统一宿主、本机 Web 管理及桥接
 
 - `msn_client.py`：共用 MSNP8/9 客户端，实现派发/通知/聊天连接、联系人同步、显式允许的私人会话、纯文本消息与确认事件。
 - `crosstalk.py`：首选公共服务的兼容入口；`service_profile.py` 固定 CrossTalk 候选端点、独立配置备用服务的地址及端口。
@@ -18,15 +18,16 @@
 - `outbox.py`：可选 SQLite 持久化任务、Email/Telegram 用户独立 MSN 授权、幂等请求、一次性派发及 ACK 状态；不自动启用或重投未知任务。
 - `telegram_bot.py` 与 `telegram_bridge.py`：Telegram Bot API HTTPS 客户端、显式私聊绑定以及双向桥接适配器；仅离线回归通过，未进行真实 Bot 联调。
 - `email_adapter.py`：兼容现有 Suite Email 私有 IM 接口、双密钥与独立授权、版本冲突、整用户撤权、队列派发及出站状态。入站历史、旧 UI 请求去重及完整 Email/Console 联调仍待开发。
+- `unified_host.py` 与 `management_web.py`：单一 MSN runtime、Email 和 Telegram 工作线程、本机 Web 管理及显式连接，默认不登录；Dockerfile / Compose 为 Debian/Linux 开发部署。
 - `client_config.py` 与 `msn_console.py`：无密码配置与本地交互式诊断入口，用于后续经许可的真实服务普通功能联调；没有 Web 监听或默认登录。
 - `passport_twn.py`：明确指定 HTTPS 认证地址，证书和主机名验证、不跟随认证重定向。
 - `msnp_*.py`：协议编解码和传输，按服务和端口角色核验跳转地址，CrossTalk 不允许连接私有 IP。
 - `tests/`：独立协议帧、局部套接字、故障注入、权限及服务切换回归，无需容器、数据库、真实账户或公共服务。
 - `upstream.json` 与 `tools/audit_candidate.py`：保留 AZUL 候选镜像的可追溯源码核验，不安装、不执行、不部署 AZUL；旧自建实验留在 Git 历史中。
 
-**当前仅完成离线协议和管理核心验证。** 自建备用服务端本身、真实 CrossTalk 账户联调、Telegram 真实服务、真实 Email/Console 组合联调、Windows GUI 及 Linux Docker/Web 尚未完成验收；不能作为生产版使用。
+**当前仅完成离线协议和管理核心验证。** 自建备用服务端本身、真实 CrossTalk 账户联调、Telegram 真实服务、真实 Email/Console 组合联调、独立 Windows 桌面 GUI 及真实 Linux Docker/Web 部署尚未完成验收；不能作为生产版使用。
 
-调用示例及边界见 [共用客户端架构](docs/CLIENT-ARCHITECTURE.md)、[后台运行及本地联调](docs/RUNTIME.md)、[持久化投递与独立授权](docs/OUTBOX.md)、[Telegram 桥接](docs/TELEGRAM.md)、[Email 接入](docs/EMAIL.md)，历史协议审查见 [直接客户端审查](docs/DIRECT-CLIENT-AUDIT.md)。
+调用示例及边界见 [共用客户端架构](docs/CLIENT-ARCHITECTURE.md)、[后台运行及本地联调](docs/RUNTIME.md)、[持久化投递与独立授权](docs/OUTBOX.md)、[Telegram 桥接](docs/TELEGRAM.md)、[Email 接入](docs/EMAIL.md)、[统一宿主及本机管理](docs/UNIFIED-HOST.md)，历史协议审查见 [直接客户端审查](docs/DIRECT-CLIENT-AUDIT.md)。
 
 ## 离线回归
 

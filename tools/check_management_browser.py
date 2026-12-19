@@ -1,0 +1,92 @@
+"""Optional Chromium browser check of the actual local owner UI.
+
+Requires Playwright and an installed Chromium executable. Uses synthetic
+accounts and fake MSN/Telegram transport; no public network access.
+"""
+import argparse
+from pathlib import Path
+import tempfile
+import sys
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path[:0]=[str(ROOT),str(ROOT/"tests")]
+from playwright.sync_api import sync_playwright,expect
+from client_config import ClientConfig
+from client_runtime import ClientRuntime
+from connection_manager import ConnectionManager
+from unified_host import UnifiedHost,TelegramConfig
+from telegram_bridge import Binding
+from telegram_bot import TelegramBot
+from test_client_runtime import configs,PEER,wait_for
+from test_telegram_bridge import Api,BridgeClient,BOT,USER,DEST,TOKEN
+from test_unified_host import ManagementFixture,KEY
+
+
+def check(chromium,screenshot=None):
+    fake=Api()
+    with tempfile.TemporaryDirectory() as tmp:
+        def runtime(*a,**kw):
+            return ClientRuntime(*a,**kw,_manager_factory=lambda p,b:ConnectionManager(p,b,_client_factory=BridgeClient))
+        with UnifiedHost(ClientConfig(*configs()),Path(tmp)/"state",
+                         telegram=TelegramConfig(BOT,(Binding(USER,*DEST,receive=True),)),telegram_token=TOKEN,
+                         _runtime_factory=runtime,_bot_factory=lambda token,bot:TelegramBot(token,bot,_request=fake)) as host:
+            wait_for(lambda:host.adapter_status()["telegram"]=="running")
+            web=ManagementFixture(host)
+            try:
+                url="http://127.0.0.1:"+str(web.server.server_port)
+                with sync_playwright() as p:
+                    browser=p.chromium.launch(executable_path=chromium,headless=True)
+                    try:
+                        page=browser.new_page(viewport={"width":1280,"height":850})
+                        errors=[];page.on("pageerror",lambda error:errors.append(str(error)))
+                        page.goto(url)
+                        page.locator("#key").fill(KEY)
+                        page.get_by_role("button",name="解锁").click()
+                        expect(page.locator("#workspace")).to_be_visible(timeout=10000)
+                        expect(page.locator("#state")).to_have_text("离线")
+                        page.get_by_role("button",name="刷新授权").click()
+                        expect(page.get_by_role("button",name="授权",exact=True)).to_be_visible()
+                        page.get_by_role("button",name="授权",exact=True).click()
+                        expect(page.get_by_role("button",name="撤权",exact=True)).to_be_visible()
+                        page.locator("#password").fill("fixture")
+                        page.locator("#consent").check()
+                        page.get_by_role("button",name="连接",exact=True).click()
+                        expect(page.locator("#state")).to_have_text("在线",timeout=10000)
+                        expect(page.locator("#contacts")).to_contain_text(PEER,timeout=10000)
+                        page.get_by_role("button",name="选择",exact=True).click()
+                        page.get_by_role("button",name="打开会话",exact=True).click()
+                        expect(page.locator("#events")).to_contain_text("ready",timeout=10000)
+                        page.locator("#body").fill("Browser test <script>not HTML</script>")
+                        page.get_by_role("button",name="发送",exact=True).click()
+                        expect(page.locator("#events")).to_contain_text("sent",timeout=10000)
+                        expect(page.locator("#body")).to_have_value("")
+                        # Simulate a retained remote message containing markup.
+                        # The browser must render it as text, not create DOM.
+                        host.runtime._append("message",host.runtime.snapshot().connection,
+                                             (PEER,"remote","<img id=remote-xss src=x>"))
+                        expect(page.locator("#events")).to_contain_text("<img id=remote-xss src=x>",timeout=10000)
+                        expect(page.locator("#remote-xss")).to_have_count(0)
+                        if screenshot:
+                            page.screenshot(path=screenshot,full_page=True)
+                        page.set_viewport_size({"width":390,"height":844})
+                        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"),"mobile overflow"
+                        expect(page.locator("#workspace")).to_be_visible()
+                        page.get_by_role("button",name="断开",exact=True).click()
+                        expect(page.locator("#state")).to_have_text("离线")
+                        page.get_by_role("button",name="锁定界面").click()
+                        expect(page.locator("#unlock")).to_be_visible()
+                        expect(page.locator("#events")).to_be_empty()
+                        assert not errors,errors
+                    finally:
+                        browser.close()
+            finally:
+                web.close()
+    print("Management Chromium desktop/mobile, login, contact, chat, send/ACK, grant and lock checks passed.")
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--chromium",required=True)
+    parser.add_argument("--screenshot")
+    args=parser.parse_args()
+    check(args.chromium,args.screenshot)

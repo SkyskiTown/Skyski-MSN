@@ -157,12 +157,14 @@ class TelegramBridge:
             return None
         return sender["id"], body
 
-    def poll_updates(self):
+    def poll_updates(self,stop=None):
         self._require()
         offset = self.ledger.offset()
         updates = self.bot.get_updates(offset)
         accepted = 0
         for update in updates:
+            if stop is not None and stop.is_set():
+                break
             ident = update["update_id"]
             if ident < offset:
                 continue
@@ -184,7 +186,7 @@ class TelegramBridge:
             self.ledger.advance(offset)
         return accepted
 
-    def dispatch_pending(self):
+    def dispatch_pending(self,stop=None):
         self._require()
         snap = self.runtime.snapshot()
         if snap.state != "online" or snap.connection is None:
@@ -192,6 +194,8 @@ class TelegramBridge:
         ref = snap.connection
         count = 0
         for b in self.by_user.values():
+            if stop is not None and stop.is_set():
+                break
             if (b.provider,b.account) != (ref.provider,ref.account):
                 continue
             actor = b.actor(self.bot_id)
@@ -221,12 +225,14 @@ class TelegramBridge:
                     count += int(outcome.status in ("awaiting_ack","sent","unknown"))
         return count
 
-    def forward_messages(self):
+    def forward_messages(self,stop=None):
         self._require()
         # EventGap is deliberate: stop, not silent message loss/replay.
         batch = self.runtime.events(self.cursor,limit=100)
         count = 0
         for record in batch.records:
+            if stop is not None and stop.is_set():
+                break
             if record.kind == "message" and record.connection is not None:
                 ref = record.connection
                 peer, _, body = record.data
@@ -249,19 +255,19 @@ class TelegramBridge:
             self.cursor = record.sequence
         return count
 
-    def cycle(self):
+    def cycle(self,stop=None):
         self._require()
-        self.dispatch_pending()
-        self.forward_messages()
-        self.poll_updates()
-        self.dispatch_pending()
-        self.forward_messages()
+        for phase in (self.dispatch_pending,self.forward_messages,self.poll_updates,
+                      self.dispatch_pending,self.forward_messages):
+            if stop is not None and stop.is_set():
+                return
+            phase(stop)
 
     def run(self, stop):
         """Explicit foreground worker; caller handles failures/shutdown."""
         self._require()
         while not stop.is_set():
-            self.cycle()
+            self.cycle(stop)
             if stop.wait(0.25):
                 break
 

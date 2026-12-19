@@ -81,8 +81,9 @@ def _delivery_status(status):
 
 
 class EmailAPI:
-    def __init__(self, runtime, config, gateway_key, admin_key):
+    def __init__(self, runtime, config, gateway_key, admin_key, *, can_send=lambda:True):
         self.runtime = runtime
+        self._can_send = can_send
         self._gateway, self._admin = _token(gateway_key), _token(admin_key)
         if hmac.compare_digest(self._gateway,self._admin):
             raise ValueError("Email API keys must differ")
@@ -159,6 +160,8 @@ class EmailAPI:
             _fields(b,("actor",))
             return 200,{"contacts":[_contact(d) for d in _await(r.email_contacts(_actor(b["actor"])))]}
         if path == "/v1/im/send":
+            if not self._can_send():
+                return 503,{"error":"dispatcher unavailable"}
             _fields(b,("actor","platform","address","body"),("request_id",))
             # Legacy Email has no request ID and does not retry. A future
             # updated Email caller may supply a durable request ID.
@@ -250,7 +253,7 @@ class EmailDispatcher:
         self._open_at = {}
         self._connection = None
 
-    def cycle(self):
+    def cycle(self,stop=None):
         r = self.runtime
         snap = r.snapshot()
         ref = snap.connection
@@ -261,8 +264,12 @@ class EmailDispatcher:
             return 0
         sent = 0
         for job in _await(r.pending_email(ref)):
+            if stop is not None and stop.is_set():
+                break
             try:
                 state = _await(r.chat_state(ref,job.peer))
+                if stop is not None and stop.is_set():
+                    break
                 if state == "idle" and time.monotonic() >= self._open_at.get(job.peer,0):
                     self._open_at[job.peer] = time.monotonic()+30
                     _await(r.open_job_chat(ref,job.actor,job.id))

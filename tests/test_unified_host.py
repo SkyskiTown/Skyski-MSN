@@ -1,0 +1,297 @@
+"""Full local HTTP/worker lifecycle regression, without real service traffic."""
+import http.client
+import json
+import os
+from pathlib import Path
+import tempfile
+from threading import Event,Thread
+import time
+import unittest
+from unittest.mock import patch
+
+from client_config import ClientConfig
+from client_runtime import ClientRuntime,RuntimeOperationError
+from connection_manager import ConnectionManager
+from management_web import ManagementAPI,ManagementServer
+from telegram_bot import TelegramBot
+from telegram_bridge import Binding
+from unified_host import UnifiedHost,TelegramConfig,load_telegram_config
+from test_client_runtime import ACCOUNT,PEER,configs,wait_for
+from test_email_adapter import ACTOR as EMAIL_ACTOR,ADMIN,GATEWAY,CONTACT
+from test_telegram_bridge import Api,BridgeClient,BOT,USER,TOKEN,ACTOR as TG_ACTOR,DEST,update
+
+KEY="M"*40
+
+
+class ManagementFixture:
+    def __init__(self,host):
+        self.server=ManagementServer(ManagementAPI(host,KEY),0)
+        self.thread=Thread(target=self.server.serve_forever,kwargs={"poll_interval":.01},daemon=True)
+        self.thread.start()
+        self.post_headers={"Authorization":"Bearer "+KEY,"Content-Type":"application/json",
+                           "X-Skyski-Request":"1","Origin":"http://127.0.0.1:"+str(self.server.server_port)}
+
+    def close(self):
+        self.server.shutdown()
+        self.thread.join(5)
+        self.server.server_close()
+
+    def request(self,path,body=None,headers=None,raw=False):
+        conn=http.client.HTTPConnection("127.0.0.1",self.server.server_port,timeout=6)
+        try:
+            if body is None:
+                conn.request("GET",path,headers=headers or {})
+            else:
+                hdr=dict(self.post_headers,**(headers or {}))
+                conn.request("POST",path,body if raw else json.dumps(body),hdr)
+            with conn.getresponse() as response:
+                data=response.read()
+                return response.status,data,dict(response.getheaders())
+        finally:
+            conn.close()
+
+    def post(self,path,body=None,**kwargs):
+        status,data,_=self.request(path,body if body is not None else {},**kwargs)
+        return status,json.loads(data)
+
+
+class UnifiedTests(unittest.TestCase):
+    def setUp(self):
+        folder=tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path=Path(folder.name)/"state"
+        self.config=ClientConfig(*configs())
+        self.telegram=TelegramConfig(BOT,(Binding(USER,*DEST,receive=True),))
+        self.api=Api()
+        self.clients=[]
+        self.gate=None
+
+    def runtime_factory(self,*a,**kw):
+        def factory(*args,**kwargs):
+            c=BridgeClient(*args,**kwargs,gate=self.gate)
+            self.clients.append(c)
+            return c
+        return ClientRuntime(*a,**kw,_manager_factory=lambda p,b:ConnectionManager(p,b,_client_factory=factory))
+
+    def host(self,email=True,telegram=True):
+        h=UnifiedHost(self.config,self.path,email_keys=(GATEWAY,ADMIN) if email else None,email_port=0,
+                      telegram=self.telegram if telegram else None,telegram_token=TOKEN if telegram else None,
+                      _runtime_factory=self.runtime_factory,_bot_factory=lambda token,bot:TelegramBot(token,bot,_request=self.api))
+        h.start()
+        self.addCleanup(h.close)
+        if email:
+            wait_for(lambda:h.adapter_status()["email"]=="running")
+        if telegram:
+            wait_for(lambda:h.adapter_status()["telegram"] in ("running","failed"))
+        web=ManagementFixture(h)
+        self.addCleanup(web.close)
+        return h,web
+
+    def email(self,h,path,body,key=GATEWAY):
+        conn=http.client.HTTPConnection(*h.email_address,timeout=6)
+        try:
+            conn.request("POST",path,json.dumps(body),{"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+            with conn.getresponse() as response:
+                return response.status,json.loads(response.read())
+        finally:
+            conn.close()
+
+    def connect(self,h,w,provider="crosstalk"):
+        self.assertEqual(w.post("/api/connect",{"provider":provider,"password":"fixture","confirm_legacy_tcp":True})[0],202)
+        wait_for(lambda:h.runtime.snapshot().state=="online")
+        return h.runtime.snapshot().connection.generation
+
+    def grant_email(self,h):
+        _,s=self.email(h,"/v1/admin/grant-snapshot",{},ADMIN)
+        _,v=self.email(h,"/v1/admin/grant-version",{"actor":EMAIL_ACTOR},ADMIN)
+        self.assertEqual(self.email(h,"/v1/admin/grant",dict(CONTACT,actor=EMAIL_ACTOR,allowed=True,
+            expected_version=v["version"],expected_revision=s["revision"]),ADMIN)[0],200)
+
+    def grant_telegram(self,w):
+        _,s=w.post("/api/telegram")
+        b=s["bindings"][0]
+        self.assertEqual(w.post("/api/telegram/grant",{"user_id":USER,"allowed":True,"version":b["version"]})[0],200)
+        self.assertEqual(w.post("/api/telegram/grant",{"user_id":USER,"allowed":True,"version":b["version"]})[0],409)
+
+    def test_defaults_stay_offline_no_adapters(self):
+        h,w=self.host(False,False)
+        status=w.post("/api/status")[1]
+        self.assertEqual(status["state"],"offline")
+        self.assertEqual(status["adapters"],{"email":"disabled","telegram":"disabled"})
+        self.assertEqual(self.api.calls,[])
+        self.assertFalse(self.clients)
+        self.assertIsNone(h.email_address)
+        self.assertEqual(w.request("/healthz")[0],200)
+
+    def test_web_auth_origin_and_static_csp(self):
+        h,w=self.host(False,False)
+        self.assertEqual(w.request("/")[0],200)
+        self.assertIn("frame-ancestors 'none'",w.request("/")[2]["Content-Security-Policy"])
+        self.assertEqual(w.request("/app.js")[0],200)
+        self.assertEqual(w.request("/style.css")[0],200)
+        self.assertEqual(w.request("/../outbox.sqlite")[0],404)
+        self.assertEqual(w.post("/api/status",headers={"Authorization":"Bearer "+ADMIN})[0],401)
+        self.assertEqual(w.post("/api/status",headers={"Origin":"https://example.invalid"})[0],403)
+        self.assertEqual(w.post("/api/status",headers={"Host":"example.invalid"})[0],403)
+        self.assertEqual(w.post("/api/status",headers={"X-Skyski-Request":"no"})[0],403)
+        self.assertEqual(w.request("/api/status")[0],404)
+        self.assertEqual(w.post("/api/status",body='{"x":1,"x":2}',raw=True)[0],400)
+        self.assertEqual(w.post("/api/connect",{"provider":"escargot","password":"fixture","confirm_legacy_tcp":True})[0],400)
+        self.assertEqual(w.post("/api/connect",{"provider":"crosstalk","password":"fixture","confirm_legacy_tcp":False})[0],400)
+        self.assertFalse(self.clients)
+
+    def test_connect_is_one_attempt_and_stale_ref_rejected(self):
+        self.gate=Event()
+        self.addCleanup(self.gate.set)
+        h,w=self.host(False,False)
+        payload={"provider":"crosstalk","password":"fixture","confirm_legacy_tcp":True}
+        try:
+            self.assertEqual(w.post("/api/connect",payload)[0],202)
+            self.assertEqual(w.post("/api/connect",payload)[0],409)
+        finally:
+            self.gate.set()
+        wait_for(lambda:h.runtime.snapshot().state=="online")
+        ref=h.runtime.snapshot().connection.generation
+        self.assertEqual(w.post("/api/contacts",{"generation":ref})[1]["contacts"][0]["account"],PEER)
+        self.assertEqual(w.post("/api/open",{"generation":ref,"peer":PEER})[0],202)
+        self.assertEqual(w.post("/api/send",{"generation":ref,"peer":PEER,"body":"web message"})[0],202)
+        wait_for(lambda:any(e.kind=="sent" for e in h.runtime.events().records))
+        event=w.post("/api/events",{"after":0})[1]
+        self.assertTrue(any(e["kind"]=="sent" for e in event["records"]))
+        self.assertEqual(w.post("/api/disconnect",{"generation":ref})[0],200)
+        backup_ref=self.connect(h,w,"selfhost")
+        self.assertNotEqual(backup_ref,ref)
+        self.assertEqual(w.post("/api/send",{"generation":ref,"peer":PEER,"body":"wrong route"})[0],403)
+        self.assertEqual([c.provider for c in self.clients],["crosstalk","selfhost"])
+
+    def test_one_runtime_shared_by_email_and_telegram(self):
+        h,w=self.host()
+        self.grant_email(h)
+        self.grant_telegram(w)
+        self.api.updates=[update(7,"Telegram message")]
+        job=self.email(h,"/v1/im/send",dict(CONTACT,actor=EMAIL_ACTOR,body="Email message"))[1]["job"]
+        wait_for(lambda:len(h.runtime.list_jobs(TG_ACTOR).result(3))==1)
+        self.assertFalse(self.clients)
+        self.connect(h,w)
+        wait_for(lambda:h.runtime.job_status(EMAIL_ACTOR,job).result(3).status=="sent")
+        wait_for(lambda:h.runtime.list_jobs(TG_ACTOR).result(3)[0].status=="sent")
+        self.assertEqual(len(self.clients),1)
+        self.assertEqual(len([x for x in self.clients[0].calls if x[0]=="send"]),2)
+        self.assertEqual(self.email(h,"/v1/im/history",dict(CONTACT,actor=EMAIL_ACTOR))[1]["outgoing"][0]["status"],"sent")
+        h.close()
+        self.assertEqual(h.runtime.snapshot().state,"stopped")
+        self.assertEqual(h.adapter_status(),{"email":"stopped","telegram":"stopped"})
+        h2,w2=self.host()
+        self.assertEqual(h2.runtime.job_status(EMAIL_ACTOR,job).result(3).status,"sent")
+
+    def test_telegram_failure_does_not_break_email_or_trigger_fallback(self):
+        self.api.updates=[{"update_id":True}]
+        h,w=self.host()
+        wait_for(lambda:h.adapter_status()["telegram"]=="failed")
+        self.assertEqual(w.request("/healthz")[0],503)
+        self.assertEqual(h.adapter_status()["email"],"running")
+        self.grant_email(h)
+        job=self.email(h,"/v1/im/send",dict(CONTACT,actor=EMAIL_ACTOR,body="still works"))[1]["job"]
+        self.connect(h,w)
+        wait_for(lambda:h.runtime.job_status(EMAIL_ACTOR,job).result(3).status=="sent")
+        self.assertEqual([c.provider for c in self.clients],["crosstalk"])
+
+    def test_failed_email_dispatcher_rejects_new_sends_but_allows_revoke(self):
+        with patch("unified_host.EmailDispatcher.cycle",side_effect=RuntimeError("fixture failure")):
+            h=UnifiedHost(self.config,self.path,email_keys=(GATEWAY,ADMIN),email_port=0,
+                          _runtime_factory=self.runtime_factory).start()
+            self.addCleanup(h.close)
+            wait_for(lambda:h.adapter_status()["email"]=="failed")
+            self.grant_email(h)
+            self.assertEqual(self.email(h,"/v1/im/send",dict(CONTACT,actor=EMAIL_ACTOR,body="not queued"))[0],503)
+            self.assertEqual(h.runtime.list_jobs(EMAIL_ACTOR).result(3),())
+            self.assertEqual(self.email(h,"/v1/admin/revoke-actor",{"actor":EMAIL_ACTOR},ADMIN)[0],200)
+            self.assertFalse(h.runtime.actor_granted(EMAIL_ACTOR,*DEST).result(3))
+
+    def test_failed_login_never_tries_backup_or_leaks_password(self):
+        h,w=self.host(False,False)
+        self.assertEqual(w.post("/api/connect",{"provider":"crosstalk","password":"bad-test-password",
+                                                "confirm_legacy_tcp":True})[0],202)
+        wait_for(lambda:w.post("/api/status")[1]["login"]=="authentication_failed")
+        status=w.post("/api/status")[1]
+        self.assertEqual(status["state"],"offline")
+        self.assertNotIn("bad-test-password",json.dumps(status))
+        self.assertNotIn("secret error",json.dumps(w.post("/api/events",{"after":0})[1]))
+        self.assertEqual([c.provider for c in self.clients],["crosstalk"])
+
+    def test_removed_telegram_binding_cancels_pending(self):
+        h,w=self.host()
+        self.grant_telegram(w)
+        self.api.updates=[update(5)]
+        wait_for(lambda:len(h.runtime.list_jobs(TG_ACTOR).result(3))==1)
+        job=h.runtime.list_jobs(TG_ACTOR).result(3)[0]
+        h.close()
+        self.telegram=TelegramConfig(BOT,())
+        h2,w2=self.host()
+        self.assertEqual(h2.runtime.job_status(TG_ACTOR,job.id).result(3).status,"cancelled")
+        self.assertFalse(h2.runtime.actor_granted(TG_ACTOR,*DEST).result(3))
+        self.assertEqual(w2.post("/api/telegram")[1]["bindings"],[])
+
+    def test_bad_config_never_contacts_bot(self):
+        self.telegram=TelegramConfig(BOT,(Binding(USER,"crosstalk",ACCOUNT,"unlisted@example.invalid"),))
+        with self.assertRaises(ValueError):
+            self.host()
+        self.assertEqual(self.api.calls,[])
+
+    def test_no_second_owner_and_no_connection_after_failure(self):
+        h,w=self.host(False,False)
+        second=UnifiedHost(self.config,self.path,_runtime_factory=self.runtime_factory)
+        with self.assertRaises(RuntimeOperationError):
+            second.start()
+        self.assertEqual(h.runtime.snapshot().state,"offline")
+        self.assertEqual(self.clients,[])
+
+    def test_stop_during_long_poll_no_new_enqueue(self):
+        entered,release=Event(),Event()
+        self.addCleanup(release.set)
+        original=self.api
+        class BlockApi(Api):
+            def __call__(self,method,params,timeout):
+                if method=="getUpdates":
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("fixture gate")
+                    self.updates=[update(10)]
+                return super().__call__(method,params,timeout)
+        self.api=BlockApi()
+        h,w=self.host()
+        self.grant_telegram(w)
+        self.assertTrue(entered.wait(5))
+        closer=Thread(target=h.close)
+        closer.start()
+        try:
+            wait_for(lambda:h._stop.is_set())
+            self.assertTrue(closer.is_alive())
+        finally:
+            release.set()
+            closer.join(5)
+        self.assertFalse(closer.is_alive())
+        self.api=original
+        h2,w2=self.host()
+        self.assertEqual(h2.runtime.list_jobs(TG_ACTOR).result(3),())
+
+
+class TelegramConfigTests(unittest.TestCase):
+    def test_load_password_free_config_and_reject_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"telegram.json"
+            b={"user_id":USER,"provider":"crosstalk","account":ACCOUNT,"peer":PEER,"receive":False}
+            obj={"bot_id":BOT,"bindings":[b]}
+            path.write_text(json.dumps(obj),encoding="utf-8")
+            self.assertEqual(load_telegram_config(path).bindings[0].destination,DEST)
+            for bad in (dict(obj,token=TOKEN),dict(obj,bindings=[b,b]),dict(obj,bot_id=True)):
+                path.write_text(json.dumps(bad),encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_telegram_config(path)
+
+    @unittest.skipIf(os.name=="nt","POSIX permissions only")
+    def test_nonprivate_state_dir_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"state";p.mkdir(mode=0o755);p.chmod(0o755)
+            with self.assertRaises(PermissionError):
+                UnifiedHost(ClientConfig(*configs()),p)
