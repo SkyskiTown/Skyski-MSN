@@ -170,6 +170,12 @@ class UnifiedHost:
                 # Remove any stale binding grants before worker may dispatch.
                 self.runtime.configure_telegram_bindings(
                     tuple((b.actor(self.telegram.bot_id),*b.destination) for b in self.telegram.bindings)).result(5)
+            # Capture configured private receives even if Telegram is temporarily
+            # unavailable at adapter startup. Disabling Telegram clears pending text.
+            self.runtime.configure_telegram_receivers(
+                self.telegram.bot_id if self.telegram else None,
+                tuple((b.actor(self.telegram.bot_id),*b.destination)
+                      for b in self.telegram.bindings if b.receive) if self.telegram else ()).result(5)
             if self._email_server is not None:
                 self._worker("email",self._email_loop)
                 self._http_thread = Thread(target=self._email_server.serve_forever,

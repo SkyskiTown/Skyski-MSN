@@ -290,6 +290,33 @@ class UnifiedTests(unittest.TestCase):
         wait_for(lambda:h.runtime.job_status(EMAIL_ACTOR,job).result(3).status=="sent")
         self.assertEqual([c.provider for c in self.clients],["crosstalk"])
 
+    def test_telegram_worker_failure_preserves_inbox_until_host_restart(self):
+        class IdentifyFailure(Api):
+            def __call__(self,method,params,timeout):
+                if method=="getMe":
+                    return 200,b'{"ok":true,"result":{"id":1,"is_bot":true}}'
+                return super().__call__(method,params,timeout)
+        # Authorize through the management path while Telegram is healthy,
+        # then simulate a failed Bot identification on the following startup.
+        h,w=self.host(False,True)
+        self.grant_telegram(w)
+        h.close()
+        self.api=IdentifyFailure()
+        h2,w2=self.host(False,True)
+        self.assertEqual(h2.adapter_status()["telegram"],"failed")
+        self.connect(h2,w2)
+        self.clients[-1].events=[("message",PEER,"Fixture","received while Bot unavailable")]
+        wait_for(lambda:bool(h2.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)))
+        self.assertEqual(h2.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)[0].status,"pending")
+        self.assertEqual(self.api.calls,[])
+        h2.close()
+        self.api=Api()
+        h3,w3=self.host(False,True)
+        self.connect(h3,w3)
+        wait_for(lambda:h3.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)[0].status=="sent")
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],
+                         ["received while Bot unavailable"])
+
     def test_failed_email_dispatcher_rejects_new_sends_but_allows_revoke(self):
         with patch("unified_host.EmailDispatcher.cycle",side_effect=RuntimeError("fixture failure")):
             h=UnifiedHost(self.config,self.path,email_keys=(GATEWAY,ADMIN),email_port=0,

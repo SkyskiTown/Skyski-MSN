@@ -22,6 +22,7 @@ from passport_twn import TicketError
 from outbox import DurableOutbox, RevisionConflict, OutboxCapacity, actor_id, job_key, request_key, route
 from outbound_policy import DEFAULT_POLICY, OutboundPolicy, PolicyRejected, SendBudget
 from identity_book import Identity, IdentityBook, BindingDenied, binding_token, usable_name, UNNAMED
+from telegram_bot import positive_id, valid_message
 
 
 class RuntimeOperationError(RuntimeError):
@@ -125,6 +126,9 @@ class ClientRuntime:
         self._manager = None
         self._telegram_bot_id = None
         self._static_telegram = ()
+        self._receiver_bot_id = None
+        self._receiver_routes = frozenset()
+        self._next_inbox_maintenance = 0.0
         self._auto_known = False
         self._active_auto = ()
         self._verified_auto = ()
@@ -327,6 +331,46 @@ class ClientRuntime:
         self._append("binding_"+status,ref,(peer,))
         return True
 
+    def _receive_routes(self, *, active=False):
+        if self._receiver_bot_id is None:
+            return frozenset()
+        prefix=f"telegram:{self._receiver_bot_id}."
+        dynamic=tuple((row[5],*row[:3]) for row in self._active_auto if row[5] is not None) if active else self._verified_auto
+        return self._receiver_routes | frozenset(row for row in dynamic if row[0].startswith(prefix))
+
+    def _capture_telegram(self,event):
+        # Ordinary message events are produced only by the authenticated
+        # private switchboard, after its contact-eligibility check. Reserved
+        # binding messages were intercepted before this function.
+        ref=event.connection
+        peer,_,body=event.data
+        if self._receiver_bot_id is None or not valid_message(body):
+            return
+        for actor,provider,account,target in self._receive_routes(active=True):
+            if (provider,account,target)!=(ref.provider,ref.account,peer):
+                continue
+            # Recheck a still-existing roster; a final valid message followed
+            # by socket loss in the same batch may still be persisted.
+            manager=self._manager
+            if manager.active==ref and manager.online:
+                if not any(c.account==peer and c.allowed and c.eligible and not c.changing
+                           for c in manager.contacts(ref)):
+                    continue
+            try:
+                self._outbox.capture_inbox(actor,provider,account,peer,body)
+            except OutboxCapacity:
+                self._append("telegram_inbox_full",ref,(peer,),error="queue_full")
+
+    def _claim_telegram(self,manager,ref,ident):
+        if self._receiver_bot_id is None or manager.active!=ref or not manager.online:
+            return None
+        roster={c.account:c for c in manager.contacts(ref)}
+        routes=frozenset(row for row in self._receive_routes(active=True)
+                         if row[1:3]==(ref.provider,ref.account)
+                         and row[3] in roster and roster[row[3]].allowed
+                         and roster[row[3]].eligible and not roster[row[3]].changing)
+        return self._outbox.claim_inbox(ident,ref.provider,ref.account,self._receiver_bot_id,routes)
+
     def _publish(self, events):
         for event in events:
             display_name=display_source=None
@@ -354,6 +398,7 @@ class ClientRuntime:
                 if event.kind == "message":
                     ref = event.connection
                     grants = self._outbox.telegram_receive_grants(ref.provider,ref.account,event.data[0])
+                    self._capture_telegram(event)
             self._append(event.kind,event.connection,event.data,event.delivery,telegram_grants=grants,
                          display_name=display_name,display_source=display_source)
             if event.kind in ("contact_changed","contact_rejected","contact_unknown"):
@@ -491,6 +536,40 @@ class ClientRuntime:
         if len(normalized)>100:
             raise ValueError("Too many Telegram bindings")
         return self._outbox_submit("configure_telegram_bindings", normalized)
+
+    def configure_telegram_receivers(self,bot_id,routes):
+        """Trusted host/adapter, explicit private receive opt-in, not a grant."""
+        routes=tuple((actor_id(actor),*self._route(provider,account,peer))
+                     for actor,provider,account,peer in routes)
+        if bot_id is None:
+            if routes:
+                raise ValueError("Receiver requires a bot")
+        elif not positive_id(bot_id) or any(not a.startswith(f"telegram:{bot_id}.") or
+                not a[len(f"telegram:{bot_id}."):].isdigit() or
+                a[len(f"telegram:{bot_id}."):].startswith("0") or
+                len(a[len(f"telegram:{bot_id}."):])>16 or
+                not positive_id(int(a[len(f"telegram:{bot_id}."):])) or
+                int(a[len(f"telegram:{bot_id}."):])==bot_id for a,*_ in routes):
+            raise ValueError("Invalid Telegram receiver")
+        if len(routes)>100 or len({r[0] for r in routes})!=len(routes) or len({r[1:] for r in routes})!=len(routes):
+            raise ValueError("Ambiguous Telegram receiver")
+        return self._outbox_submit("configure_telegram_receivers",bot_id,frozenset(routes))
+
+    def pending_telegram_inbox(self,ref,limit=100):
+        if type(limit) is not int or not 1<=limit<=100:
+            raise ValueError("Invalid receive queue limit")
+        return self._outbox_submit("pending_telegram_inbox",self._ref(ref),limit)
+
+    def claim_telegram_inbox(self,ref,ident):
+        return self._outbox_submit("claim_telegram_inbox",self._ref(ref),job_key(ident))
+
+    def finish_telegram_inbox(self,ident,status):
+        return self._outbox_submit("finish_telegram_inbox",job_key(ident),status)
+
+    def telegram_inbox_history(self,actor,provider,account,peer,limit=5):
+        if type(limit) is not int or not 1<=limit<=100:
+            raise ValueError("Invalid receive history limit")
+        return self._outbox_submit("inbox_history",actor_id(actor),*self._route(provider,account,peer),limit)
 
     def telegram_grant(self, actor, provider, account, peer, allowed, version):
         return self._outbox_submit("telegram_grant",actor_id(actor),*self._route(provider,account,peer),
@@ -640,12 +719,32 @@ class ClientRuntime:
             elif name in ("disconnect", "set_allowed_peers"):
                 if name=="set_allowed_peers" and args[0]==manager.active and self._outbox is not None:
                     ref,peers=args
+                    for _,p,a,peer in self._receiver_routes:
+                        if (p,a)==(ref.provider,ref.account) and peer not in peers:
+                            self._outbox.cancel_inbox_route(p,a,peer)
                     for p,a,peer,*_ in self._outbox.auto_contacts():
                         if (p,a)==(ref.provider,ref.account) and peer not in peers:
                             self._cancel_binding_route(ref,peer)
                     self._reconcile_auto(manager)
                 self._publish(getattr(manager, name)(*args))
                 result = None
+            elif name=="configure_telegram_receivers":
+                bot_id,routes=args
+                if self._identity_book is not None and (bot_id!=self._telegram_bot_id or
+                        not routes.issubset(self._static_telegram)):
+                    raise PermissionError("Receiver configuration differs from trusted host")
+                self._receiver_bot_id,self._receiver_routes=bot_id,routes
+                self._outbox.reconcile_inbox(self._receive_routes())
+                result=None
+            elif name=="pending_telegram_inbox":
+                ref,limit=args
+                result=() if self._receiver_bot_id is None or manager.active!=ref or not manager.online else \
+                    self._outbox.pending_inbox(ref.provider,ref.account,self._receiver_bot_id,limit)
+            elif name=="claim_telegram_inbox":
+                result=self._claim_telegram(manager,*args)
+            elif name=="finish_telegram_inbox":
+                self._outbox.finish_inbox(*args)
+                result=None
             elif name=="automatic_bindings":
                 result=tuple((row[5],*row[:3]) for row in self._active_auto if row[5] is not None)
             elif name=="verified_telegram_bindings":
@@ -655,7 +754,7 @@ class ClientRuntime:
             elif name in ("grant", "granted", "revoke", "enqueue", "status", "list_jobs", "pending_jobs", "cancel",
                           "email_snapshot", "grant_version", "email_grant", "revoke_all",
                           "email_contacts", "email_history", "email_enqueue", "pending_email",
-                          "configure_telegram_bindings", "telegram_grant", "telegram_grant_view"):
+                          "configure_telegram_bindings", "telegram_grant", "telegram_grant_view", "inbox_history"):
                 result = getattr(self._outbox, name)(*args)
             elif name == "open_job_chat":
                 result = self._open_job_chat(manager, *args)
@@ -743,6 +842,9 @@ class ClientRuntime:
                         # Drop queued argument references promptly; Python
                         # strings cannot be guaranteed erased from memory.
                         cmd.args = ()
+                if self._outbox is not None and time.monotonic()>=self._next_inbox_maintenance:
+                    self._outbox.maintain_inbox()
+                    self._next_inbox_maintenance=time.monotonic()+60
                 # Interleave polling with commands, even when the queue is busy.
                 if not self._stop.is_set() and not self._poll(manager):
                     fatal = "internal_error"

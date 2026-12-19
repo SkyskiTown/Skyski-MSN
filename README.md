@@ -20,6 +20,7 @@
 - `identity_book.py`：独立持久身份库、MC > TG > MSN 显示名称选择、按认证来源分隔身份、定向一次性证明与双端确认；已接入本机 Web 签发、TG、获准 MSN 私聊及专用陌生 MSN 验证会话；明确启用自动添加的定向证明经过服务器 FL/AL 完整确认后可开启聊天，TG 来源也需先提交证明才可自动授权。MC / Email 真实验证适配器仍待开发。见 [身份与绑定](docs/IDENTITY-BINDING.md)。
 - `outbox.py`：可选 SQLite 持久化任务、Email/Telegram 用户独立 MSN 授权、幂等请求、一次性派发及 ACK 状态；不自动启用或重投未知任务。
 - `telegram_bot.py` 与 `telegram_bridge.py`：Telegram Bot API HTTPS 客户端、显式私聊绑定以及双向桥接适配器；仅离线回归通过，未进行真实 Bot 联调。
+- TG 收件采用独立 SQLite 待发队列，已授权普通私聊最长保留 24 小时；实际派发复查授权及在线好友资格，未知结果不重投。详见 [Telegram](docs/TELEGRAM.md)。
 - `email_adapter.py`：兼容现有 Suite Email 私有 IM 接口、双密钥与独立授权、版本冲突、整用户撤权、队列派发及出站状态。入站历史、旧 UI 请求去重及完整 Email/Console 联调仍待开发。
 - `outbound_policy.py`：参考 CrossTalk 条款的本地统一出站检查及防刷屏规则，支持管理员追加短语和域名拒绝清单。见 [MSN 出站内容规则](docs/OUTBOUND-POLICY.md)。
 - `unified_host.py` 与 `management_web.py`：单一 MSN runtime、Email 和 Telegram 工作线程、本机 Web 管理及显式连接，默认不登录；Dockerfile / Compose 为 Debian/Linux 开发部署。

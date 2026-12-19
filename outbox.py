@@ -63,6 +63,18 @@ class JobView:
     rejection: str | None = None
 
 
+@dataclass(frozen=True)
+class InboxView:
+    id: str
+    actor: str
+    provider: str
+    account: str
+    peer: str
+    status: str
+    created_at: int
+    updated_at: int
+
+
 def _private_file(path):
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -97,6 +109,11 @@ _SCHEMA = (
 
 MAX_PENDING_JOBS = 10000
 MAX_PENDING_PER_ACTOR = 1000
+MAX_INBOX_PENDING = 10000
+MAX_INBOX_PER_ACTOR = 1000
+INBOX_TTL = 24*60*60
+INBOX_HISTORY_TTL = 7*24*60*60
+MAX_INBOX_HISTORY = 10000
 
 
 class OutboxCapacity(ProtocolError):
@@ -155,7 +172,7 @@ class DurableOutbox:
                 if version in (0,1,2):
                     db.execute("ALTER TABLE jobs ADD COLUMN rejection TEXT CHECK(rejection IS NULL OR rejection IN ('policy_blocked','rate_limited'))")
                     db.execute("PRAGMA user_version=3")
-                elif version not in (3,4):
+                elif version not in (3,4,5):
                     raise ValueError("Unsupported outbox schema")
                 if version in (0,1,2,3):
                     db.execute("""CREATE TABLE auto_contacts (
@@ -163,7 +180,19 @@ class DurableOutbox:
                         contact TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),
                         actor TEXT UNIQUE,PRIMARY KEY(provider,account,peer))""")
                     db.execute("PRAGMA user_version=4")
+                if version in (0,1,2,3,4):
+                    db.execute("""CREATE TABLE telegram_inbox (
+                        id TEXT PRIMARY KEY, actor TEXT NOT NULL, provider TEXT NOT NULL,
+                        account TEXT NOT NULL, peer TEXT NOT NULL, grant_version INTEGER NOT NULL,
+                        body TEXT, status TEXT NOT NULL CHECK(status IN
+                        ('pending','dispatching','sent','unknown','rejected','cancelled','expired')),
+                        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                        CHECK((status='pending' AND body IS NOT NULL) OR (status!='pending' AND body IS NULL)))""")
+                    db.execute("CREATE INDEX inbox_scope ON telegram_inbox(provider,account,status)")
+                    db.execute("CREATE INDEX inbox_actor ON telegram_inbox(actor,status)")
+                    db.execute("PRAGMA user_version=5")
                 self._recover(db)
+                self._maintain_inbox(db)
                 # A former version/config may have queued content now blocked.
                 # Cancel without network access, before starting any adapter.
                 for row in db.execute("SELECT id,body FROM jobs WHERE status='pending'").fetchall():
@@ -199,6 +228,8 @@ class DurableOutbox:
     def _recover(db):
         db.execute("""UPDATE jobs SET status='unknown', body=NULL, updated_at=?
                       WHERE status IN ('dispatching','awaiting_ack')""", (int(time.time()),))
+        db.execute("""UPDATE telegram_inbox SET status='unknown',body=NULL,updated_at=?
+                      WHERE status='dispatching'""",(int(time.time()),))
 
     def _release(self):
         try:
@@ -248,6 +279,8 @@ class DurableOutbox:
     @staticmethod
     def _bump(db, actor):
         db.execute("UPDATE grant_revision SET revision=revision+1 WHERE id=1")
+        db.execute("""UPDATE telegram_inbox SET status='cancelled',body=NULL,updated_at=?
+                    WHERE actor=? AND status='pending'""",(int(time.time()),actor))
         db.execute("""INSERT INTO actor_versions VALUES(?,1)
                       ON CONFLICT(actor) DO UPDATE SET version=version+1""", (actor,))
 
@@ -387,6 +420,122 @@ class DurableOutbox:
                    WHERE g.actor LIKE 'telegram:%' AND g.enabled=1
                    AND g.provider=? AND g.account=? AND g.peer=?""", destination))
 
+    @staticmethod
+    def _maintain_inbox(db):
+        now=int(time.time())
+        # A backwards clock jump must not extend the lifetime of private text.
+        db.execute("""UPDATE telegram_inbox SET status='expired',body=NULL,updated_at=?
+                    WHERE status='pending' AND (created_at<=? OR created_at>?)""",
+                   (now,now-INBOX_TTL,now))
+        db.execute("""DELETE FROM telegram_inbox WHERE status NOT IN ('pending','dispatching')
+                    AND updated_at<=?""",(now-INBOX_HISTORY_TTL,))
+        db.execute("""DELETE FROM telegram_inbox WHERE rowid IN
+                    (SELECT rowid FROM telegram_inbox WHERE status NOT IN ('pending','dispatching')
+                    ORDER BY rowid DESC LIMIT -1 OFFSET ?)""",(MAX_INBOX_HISTORY,))
+
+    @staticmethod
+    def _inbox_view(row):
+        return InboxView(*(row[k] for k in ("id","actor","provider","account","peer","status",
+                                            "created_at","updated_at")))
+
+    @staticmethod
+    def _inbox_owned(db, ident):
+        row=db.execute("SELECT * FROM telegram_inbox WHERE id=?",(job_key(ident),)).fetchone()
+        if row is None:
+            raise PermissionError("Inbox item unavailable")
+        return row
+
+    @staticmethod
+    def _cancel_inbox(db,ident):
+        db.execute("""UPDATE telegram_inbox SET status='cancelled',body=NULL,updated_at=?
+                      WHERE id=? AND status='pending'""",(int(time.time()),ident))
+
+    def maintain_inbox(self):
+        with self._tx() as db:
+            self._maintain_inbox(db)
+
+    def reconcile_inbox(self, routes):
+        """Cancel pending text for removed/disabled receive routes."""
+        allowed=set(routes)
+        with self._tx() as db:
+            self._maintain_inbox(db)
+            for row in db.execute("SELECT id,actor,provider,account,peer FROM telegram_inbox WHERE status='pending'").fetchall():
+                if tuple(row)[1:] not in allowed:
+                    self._cancel_inbox(db,row["id"])
+
+    def cancel_inbox_route(self,provider,account,peer):
+        with self._tx() as db:
+            db.execute("""UPDATE telegram_inbox SET status='cancelled',body=NULL,updated_at=?
+                          WHERE provider=? AND account=? AND peer=? AND status='pending'""",
+                       (int(time.time()),*route(provider,account,peer)))
+
+    def capture_inbox(self,actor,provider,account,peer,body):
+        """Persist accepted private text before any outbound Telegram attempt."""
+        actor,destination=actor_id(actor),route(provider,account,peer)
+        from telegram_bot import valid_message
+        if not re.fullmatch(r"telegram:[1-9][0-9]*\.[1-9][0-9]*",actor) or not valid_message(body):
+            raise ValueError("Invalid Telegram inbox message")
+        with self._tx() as db:
+            self._maintain_inbox(db)
+            grant=self._grant(db,actor,destination)
+            if grant is None or not grant["enabled"]:
+                return None
+            if (db.execute("SELECT count(*) FROM telegram_inbox WHERE status='pending'").fetchone()[0]>=MAX_INBOX_PENDING or
+                db.execute("SELECT count(*) FROM telegram_inbox WHERE actor=? AND status='pending'",(actor,)).fetchone()[0]>=MAX_INBOX_PER_ACTOR):
+                raise OutboxCapacity("Telegram inbox full")
+            ident,now=uuid4().hex,int(time.time())
+            db.execute("INSERT INTO telegram_inbox VALUES(?,?,?,?,?,?,?,'pending',?,?)",
+                       (ident,actor,*destination,self._version(db,actor),body,now,now))
+            return ident
+
+    def pending_inbox(self,provider,account,bot_id,limit):
+        with self._tx() as db:
+            self._maintain_inbox(db)
+            return tuple(self._inbox_view(r) for r in db.execute(
+                """SELECT * FROM telegram_inbox WHERE provider=? AND account=?
+                AND actor LIKE ? AND status='pending' ORDER BY rowid LIMIT ?""",
+                (provider,account,f"telegram:{bot_id}.%",limit)))
+
+    def claim_inbox(self,ident,provider,account,bot_id,allowed_routes):
+        """Atomically claim once, clear text from storage, then return to adapter."""
+        with self._tx() as db:
+            self._maintain_inbox(db)
+            # A previously listed pending item may expire, be revoked, or
+            # get pruned before this separate owner command runs.
+            row=db.execute("SELECT * FROM telegram_inbox WHERE id=?",(job_key(ident),)).fetchone()
+            if row is None:
+                return None
+            actor=row["actor"]
+            destination=tuple(row[k] for k in ("provider","account","peer"))
+            if (row["status"]!="pending" or destination[:2]!=(provider,account)
+                    or not actor.startswith(f"telegram:{bot_id}.")):
+                return None
+            grant=self._grant(db,actor,destination)
+            if ((actor,*destination) not in allowed_routes or grant is None or not grant["enabled"]
+                    or row["grant_version"]!=self._version(db,actor)):
+                self._cancel_inbox(db,ident)
+                return None
+            db.execute("UPDATE telegram_inbox SET status='dispatching',body=NULL,updated_at=? WHERE id=?",
+                       (int(time.time()),ident))
+            return actor,row["body"]
+
+    def finish_inbox(self,ident,status):
+        if status not in ("sent","unknown","rejected","cancelled"):
+            raise ValueError("Invalid receive delivery result")
+        with self._tx() as db:
+            row=self._inbox_owned(db,ident)
+            if row["status"]=="dispatching":
+                db.execute("UPDATE telegram_inbox SET status=?,updated_at=? WHERE id=?",
+                           (status,int(time.time()),ident))
+            self._maintain_inbox(db)
+
+    def inbox_history(self,actor,provider,account,peer,limit):
+        with self._tx() as db:
+            self._maintain_inbox(db)
+            return tuple(self._inbox_view(r) for r in db.execute(
+                """SELECT * FROM telegram_inbox WHERE actor=? AND provider=? AND account=? AND peer=?
+                   ORDER BY rowid DESC LIMIT ?""",(actor_id(actor),*route(provider,account,peer),limit)))
+
     def email_snapshot(self):
         with self._tx() as db:
             return self._revision(db), tuple(tuple(row) for row in db.execute(
@@ -424,6 +573,9 @@ class DurableOutbox:
                 self._bump(db,actor)
             db.execute("""UPDATE jobs SET status='cancelled',body=NULL,updated_at=?
                           WHERE provider=? AND account=? AND peer=? AND status='pending'""",
+                       (int(time.time()),*destination))
+            db.execute("""UPDATE telegram_inbox SET status='cancelled',body=NULL,updated_at=?
+                       WHERE provider=? AND account=? AND peer=? AND status='pending'""",
                        (int(time.time()),*destination))
             db.execute("DELETE FROM auto_contacts WHERE provider=? AND account=? AND peer=?",destination)
 

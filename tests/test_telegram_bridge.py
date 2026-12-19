@@ -147,18 +147,22 @@ class BridgeTests(unittest.TestCase):
         folder=tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.path=Path(folder.name)/"telegram.sqlite"
-        primary,backup=configs()
         self.clients=[]
+        self.runtime=self.new_runtime()
+        self.api=Api()
+        self.binding=Binding(USER,*DEST,receive=True)
+
+    def new_runtime(self):
+        primary,backup=configs()
         def factory(*a,**kw):
             c=BridgeClient(*a,**kw)
             self.clients.append(c)
             return c
-        self.runtime=ClientRuntime(primary,backup,outbox_path=Path(folder.name)/"outbox.sqlite",
+        runtime=ClientRuntime(primary,backup,outbox_path=self.path.parent/"outbox.sqlite",
                     _manager_factory=lambda p,b:ConnectionManager(p,b,_client_factory=factory)).start()
-        self.addCleanup(self.runtime.shutdown)
-        wait_for(lambda:self.runtime.snapshot().state=="offline")
-        self.api=Api()
-        self.binding=Binding(USER,*DEST,receive=True)
+        self.addCleanup(runtime.shutdown)
+        wait_for(lambda:runtime.snapshot().state=="offline")
+        return runtime
 
     def bridge(self,bindings=None):
         bridge=TelegramBridge(self.runtime,TelegramBot(TOKEN,BOT,_request=self.api),
@@ -271,12 +275,20 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.runtime.list_jobs(ACTOR).result(5)[0].status,"pending")
         ref=self.online()
         self.emit("disconnect while forwarding")
-        with patch.object(self.runtime,"contacts",side_effect=disconnected):
+        original=self.runtime.pending_telegram_inbox
+        def pending_then_disconnect(*args):
+            f=original(*args)
+            f.result(5)
+            self.runtime.disconnect(ref).result(5)
+            return f
+        with patch.object(self.runtime,"pending_telegram_inbox",side_effect=pending_then_disconnect):
             self.assertEqual(b.forward_messages(),0)
+        self.assertEqual(self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)[0].status,"pending")
         self.online()
         self.emit("new connection")
-        self.assertEqual(b.forward_messages(),1)
-        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],["new connection"])
+        self.assertEqual(b.forward_messages(),2)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],
+                         ["disconnect while forwarding","new connection"])
 
     def test_oversized_incoming_text_does_not_stop_bridge(self):
         self.grant(); b=self.bridge(); self.online()
@@ -301,14 +313,63 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(b.forward_messages(),1)
         self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],["new message"])
 
-    def test_event_gap_stops_instead_of_silent_replay(self):
-        self.grant(); b=self.bridge()
-        cursor=b.cursor
+    def test_web_event_gap_does_not_lose_durable_message(self):
+        self.grant(); b=self.bridge(); self.online()
+        self.emit("durable despite event gap")
         with patch.object(self.runtime,"events",side_effect=EventGap(10,20)):
-            with self.assertRaises(EventGap):
-                b.forward_messages()
-        self.assertEqual(b.cursor,cursor)
-        self.assertFalse(any(m=="sendMessage" for m,p in self.api.calls))
+            self.assertEqual(b.forward_messages(),1)
+        self.assertEqual(b.forward_messages(),0)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],
+                         ["durable despite event gap"])
+
+    def test_pending_survives_runtime_restart(self):
+        self.grant(); b=self.bridge(); self.online()
+        self.emit("before restart")
+        b.close()
+        self.emit("worker offline")
+        self.runtime.shutdown()
+        self.runtime=self.new_runtime()
+        b=self.bridge()
+        self.assertEqual(b.forward_messages(),0)
+        self.online()
+        self.assertEqual(b.forward_messages(),2)
+        self.assertEqual(b.forward_messages(),0)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],
+                         ["before restart","worker offline"])
+        self.assertEqual([r.status for r in self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)],
+                         ["sent","sent"])
+
+    def test_receive_optout_cancels_pending_not_replayed_on_optin(self):
+        self.grant(); b=self.bridge(); self.online()
+        self.emit("opt out pending")
+        b.close()
+        b=self.bridge([Binding(USER,*DEST,receive=False)])
+        self.assertEqual(self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)[0].status,"cancelled")
+        self.emit("during opt out")
+        b.close()
+        b=self.bridge()
+        self.assertEqual(b.forward_messages(),0)
+        self.emit("after opt in")
+        self.assertEqual(b.forward_messages(),1)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],["after opt in"])
+
+    def test_pending_is_cancelled_when_roster_blocks_peer(self):
+        self.grant(); b=self.bridge(); ref=self.online()
+        self.emit("before block")
+        self.runtime.change_contact(ref,"block",PEER).result(5)
+        self.assertEqual(b.forward_messages(),0)
+        self.assertEqual(self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)[0].status,"cancelled")
+        self.runtime.change_contact(ref,"unblock",PEER).result(5)
+        self.assertEqual(b.forward_messages(),0)
+
+    def test_missing_roster_after_reconnect_cancels_pending(self):
+        self.grant(); b=self.bridge(); ref=self.online()
+        self.emit("before roster loss")
+        self.runtime.disconnect(ref).result(5)
+        new=self.online()
+        self.clients[-1].roster_fixture.clear()
+        self.assertEqual(b.forward_messages(),0)
+        self.assertEqual(self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)[0].status,"cancelled")
 
     def test_ambiguous_telegram_send_never_repeated(self):
         self.grant(); b=self.bridge(); self.online()
@@ -318,7 +379,7 @@ class BridgeTests(unittest.TestCase):
             b.forward_messages()
         self.api.fail=False
         self.assertEqual(b.forward_messages(),0)
-        self.assertEqual(b.ledger.db.execute("SELECT status FROM forwards").fetchone()[0],"unknown")
+        self.assertEqual(self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)[0].status,"unknown")
         self.assertEqual(len([m for m,p in self.api.calls if m=="sendMessage"]),1)
 
     def test_cursor_crash_window_receives_same_update_without_duplicate_job(self):
@@ -366,7 +427,7 @@ class BridgeTests(unittest.TestCase):
         self.emit("rejected delivery")
         with patch.object(b.bot,"send_text",side_effect=TelegramError(403)):
             self.assertEqual(b.forward_messages(),0)
-        self.assertEqual(b.ledger.db.execute("SELECT status FROM forwards").fetchone()[0],"rejected")
+        self.assertEqual(self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)[0].status,"rejected")
         self.emit("next message")
         self.assertEqual(b.forward_messages(),1)
         self.assertEqual(b.forward_messages(),0)

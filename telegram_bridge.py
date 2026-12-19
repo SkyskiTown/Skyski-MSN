@@ -5,7 +5,7 @@ import sqlite3
 import time
 from collections import OrderedDict, deque
 
-from client_runtime import EventGap, RuntimeOperationError
+from client_runtime import RuntimeOperationError
 from msnp_wire import text_payload, ProtocolError
 from outbox import _private_file, route
 from telegram_bot import TelegramError, positive_id, valid_message
@@ -132,7 +132,6 @@ class TelegramBridge:
             raise ValueError("One private chat per MSN route; ambiguous bindings rejected")
         self.ledger = TelegramLedger(ledger_path, self.bot_id)
         self.started = False
-        self.cursor = 0
         self._open_at = {}
         self._control_users = OrderedDict()
         self._control_times = deque()
@@ -166,11 +165,12 @@ class TelegramBridge:
             # but will deny that binding until an administrator grants it.
             self.runtime.actor_granted(binding.actor(self.bot_id), *binding.destination).result()
         self.bot.identify()
-        # New adapter never forwards old history without explicit consent.
-        try:
-            self.cursor = self.runtime.events(0, limit=1).latest
-        except EventGap as gap:
-            self.cursor = gap.latest
+        # Enable only explicitly opted-in routes. The unified host already
+        # enabled capture before login; standalone adapters begin here, not
+        # by replaying any old memory events.
+        self.runtime.configure_telegram_receivers(
+            self.bot_id,tuple((b.actor(self.bot_id),*b.destination)
+                              for b in self._static_bindings if b.receive)).result()
         self.started = True
         self._refresh_dynamic()
         return self
@@ -273,6 +273,13 @@ class TelegramBridge:
                "最近投递："]
         lines.extend(f"{j.request_id.rsplit(':',1)[-1]}：{names[j.status]}" for j in rows)
         if not rows:
+            lines.append("暂无消息")
+        incoming=self.runtime.telegram_inbox_history(actor,*binding.destination).result()
+        lines.append("最近 MSN → TG：")
+        inbox_names={**names,"sent":"Telegram 已接受（非已读）","rejected":"Telegram 拒绝",
+                     "expired":"待发送已过期"}
+        lines.extend(inbox_names[j.status] for j in incoming)
+        if not incoming:
             lines.append("暂无消息")
         return "\n".join(lines)
 
@@ -418,57 +425,36 @@ class TelegramBridge:
 
     def forward_messages(self,stop=None):
         self._require()
-        # EventGap is deliberate: stop, not silent message loss/replay.
-        self._refresh_dynamic()
-        batch = self.runtime.events(self.cursor,limit=100)
-        count = 0
-        for record in batch.records:
+        snap=self.runtime.snapshot()
+        if snap.state!="online" or snap.connection is None:
+            return 0
+        ref=snap.connection
+        count=0
+        for item in self.runtime.pending_telegram_inbox(ref).result():
             if stop is not None and stop.is_set():
                 break
-            if record.kind == "message" and record.connection is not None:
-                ref = record.connection
-                peer, _, body = record.data
-                b = self.by_route.get((ref.provider,ref.account,peer))
-                if b is None and record.telegram_grants:
-                    self._refresh_dynamic()
-                    b=self.by_route.get((ref.provider,ref.account,peer))
-                if (b is not None and b.receive and valid_message(body)
-                        and self.runtime.snapshot().connection == ref):
-                    actor = b.actor(self.bot_id)
-                    # A grant created after the message arrived cannot expose
-                    # earlier messages. Revoke/regrant changes the version.
-                    version = dict(record.telegram_grants).get(actor)
-                    if version is not None:
-                        try:
-                            contacts = self.runtime.contacts(ref).result()
-                        except RuntimeOperationError as exc:
-                            if exc.code != "not_allowed" or self.runtime.snapshot().connection == ref:
-                                raise
-                            contacts = ()
-                        current,allowed = self.runtime.telegram_grant_view(actor,*b.destination).result()
-                        if (allowed and current==version and self.runtime.snapshot().connection==ref
-                                and any(c.account == peer and c.allowed and c.eligible for c in contacts)
-                                and (stop is None or not stop.is_set())):
-                            if self.ledger.reserve(ref.generation,record.sequence,b.user_id):
-                                # A durable one-shot marker precedes Telegram
-                                # HTTP; an ambiguous response is never retried.
-                                try:
-                                    self.bot.send_text(b.user_id,body)
-                                except TelegramError as exc:
-                                    if exc.code==403:
-                                        self.ledger.finish(ref.generation,record.sequence,"rejected")
-                                        self.cursor=record.sequence
-                                        continue
-                                    self.ledger.finish(ref.generation,record.sequence,"unknown")
-                                    self.cursor=record.sequence
-                                    raise
-                                except BaseException:
-                                    self.ledger.finish(ref.generation,record.sequence,"unknown")
-                                    self.cursor = record.sequence
-                                    raise
-                                self.ledger.finish(ref.generation,record.sequence,"sent")
-                                count += 1
-            self.cursor = record.sequence
+            claimed=self.runtime.claim_telegram_inbox(ref,item.id).result()
+            if claimed is None:
+                continue
+            actor,body=claimed
+            # Claim commit is the irreversible dispatch boundary. Never
+            # reattempt a claimed message, even after a missing HTTP response.
+            if stop is not None and stop.is_set():
+                self.runtime.finish_telegram_inbox(item.id,"cancelled").result()
+                break
+            try:
+                self.bot.send_text(int(actor.rsplit(".",1)[-1]),body)
+            except TelegramError as exc:
+                status="rejected" if exc.code==403 else "unknown"
+                self.runtime.finish_telegram_inbox(item.id,status).result()
+                if exc.code==403:
+                    continue
+                raise
+            except BaseException:
+                self.runtime.finish_telegram_inbox(item.id,"unknown").result()
+                raise
+            self.runtime.finish_telegram_inbox(item.id,"sent").result()
+            count+=1
         return count
 
     def cycle(self,stop=None):
