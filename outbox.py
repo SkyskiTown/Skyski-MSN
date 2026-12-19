@@ -191,6 +191,20 @@ class DurableOutbox:
                           SET epoch=epoch+CASE WHEN enabled=0 THEN 1 ELSE 0 END,enabled=1""",
                        (actor, *destination))
 
+    def granted(self, actor, provider, account, peer):
+        actor, destination = actor_id(actor), route(provider, account, peer)
+        with self._tx() as db:
+            grant = self._grant(db, actor, destination)
+            return grant is not None and bool(grant["enabled"])
+
+    def pending_jobs(self, actor, limit=100):
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Invalid job list limit")
+        with self._tx() as db:
+            return tuple(self._view(row) for row in db.execute(
+                "SELECT * FROM jobs WHERE actor=? AND status='pending' ORDER BY created_at,id LIMIT ?",
+                (actor_id(actor), limit)))
+
     def revoke(self, actor, provider, account, peer):
         actor, destination = actor_id(actor), route(provider, account, peer)
         with self._tx() as db:

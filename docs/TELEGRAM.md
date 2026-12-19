@@ -1,0 +1,47 @@
+# Telegram ↔ MSN 私聊桥接
+
+本阶段实现 Telegram Bot API 的实际 HTTPS 客户端及桥接运行接口。连接 CrossTalk 仍由共享 MSN 客户端负责，自建备用只在管理员主动选择时使用。**默认没有启动任何 Telegram 或 MSN 连接，也没有使用真实账号做联调。**
+
+## 安全范围
+
+- 管理员明确配置一对一绑定：一个 Telegram 私聊用户对应一个 MSN 服务、账号及联系人。同一服务的同一联系人不允许同时绑定多个 Telegram 用户；避免不同用户之间分享私人消息。
+- 仅接受来自 Telegram API 的正常私聊文字消息，核对 chat.id 与 from.id、is_bot=false；拒绝群组、匿名发送者、机器人、命令、非文本内容和超长消息。
+- 来源 actor 为 telegram:<bot_id>.<user_id>；账号/服务/联系人授权独立于 Email。配置绑定本身不授予 MSN 权限。管理员还必须调用 runtime.grant_actor；发送时仍需 MSN 允许名单和联系人状态许可。
+- MSN → Telegram 另需绑定 receive=True、当前来源授权及有效 MSN 联系人。撤销后不再发起新转发；检查通过后已经开始的外部 HTTP 发送无法撤回。授权按实际转发时检查，不是消息历史的追溯授权。
+- Telegram Bot API 固定 api.telegram.org:443，验证 TLS 证书及主机名，不跟随重定向。getMe 必须匹配管理员配置的 Bot ID。Token 不写入数据库、配置文件或错误事件。
+- 仅启用长轮询（不修改/删除现有 webhook）。同一个 Bot 不应同时运行其他轮询程序或数据库路径；本地 SQLite 独占仅约束同一路径。本阶段收到 API 错误或事件缺口时停止并交由管理员处理，不无限重试、不自动重发不确定消息。
+- 每个 Telegram 更新完成持久化入队或明确拒绝后，才持久化 offset。入队完成但游标未写入时重收更新，由 MSN outbox 中的请求编号幂等化，不会再建任务。Telegram 长期离线可能导致服务端更新过期或重新生成更新编号，不承诺无限期保留。
+- MSN 入站事件尚只在内存保留；新适配器从当前事件末尾开始，不自动转发历史消息。事件过期抛出 EventGap 而不是悄悄跳过；后续需要入站持久化。MSN → Telegram 转发前持久化一次性尝试标记，即使崩溃或 HTTP 响应丢失也不会自动重发。SQLite 中存储游标和转发状态、不存 Telegram Token 或转发正文。此阶段未做全量消息历史或加密存储。
+
+## 可信本地集成入口
+
+下例是未来管理员/服务应用使用的接口，不是立即执行的生产部署教程。需要先确认 CrossTalk 官方端点、合法的测试账号以及 Telegram Bot。不要将真实 Token 提交至 GitHub 或聊天。
+
+```python
+import os
+from threading import Event
+from client_runtime import ClientRuntime
+from telegram_bot import TelegramBot
+from telegram_bridge import Binding, TelegramBridge
+
+# primary / backup 来自已核对过的本地客户端配置。
+# 使用仅管理员可访问的目录；Windows 需设置 ACL。
+runtime = ClientRuntime(primary, backup, outbox_path="private-data/outbox.sqlite").start()
+# 由管理员主动调用 runtime.connect(...)，不从 Telegram 自动登录。
+bot_id = 12345  # 示例，替换为自己的 Bot ID
+user_id = 98765 # 示例，替换为经验证的私人 Telegram 用户 ID
+binding = Binding(user_id, "crosstalk", "owner@example.invalid",
+                  "friend@example.invalid", receive=True)
+runtime.grant_actor(binding.actor(bot_id), *binding.destination).result()
+bot = TelegramBot(os.environ["TELEGRAM_BOT_TOKEN"], bot_id)
+stop = Event()
+try:
+    with TelegramBridge(runtime, bot, "private-data/telegram.sqlite", [binding]) as bridge:
+        bridge.run(stop)  # 由可信宿主显式启动；停止时设置 stop
+finally:
+    runtime.shutdown()
+```
+
+运行线程须独立于 MSN 后台所有者。Telegram 请求的超时会使停止等待延迟；不要把 stop 已设置当作线程已退出。命令失败、权限撤销、切换备用服务时，未完成的任务保留原路由及实际状态；只有 pending 且聊天可用的授权任务自动走一次持久化派发。当前没有自动发回 Telegram 的“已读”或“送达”通知，不能把 MSN ACK 当作已读。
+
+Bot API 参考：https://core.telegram.org/bots/api （getMe、getUpdates、sendMessage）。本阶段只使用上述公开接口，CI 通过注入的本地模拟返回验证协议、TLS 配置、权限、去重、错误处理、游标断点与双向桥接，不连接 Telegram 或 CrossTalk 公共服务。

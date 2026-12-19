@@ -163,6 +163,23 @@ class MsnClient:
             self.last_close_events = self.close()
             raise
 
+    def chat_state(self, peer):
+        peer = address(peer)
+        if not self.online or not self.dispatch.eligible(peer):
+            return "unavailable"
+        chat = self.sessions.get(peer)
+        if chat is not None:
+            if chat.connection.closed:
+                return "unavailable"
+            if not chat.session.ready:
+                return "opening"
+            return "busy" if chat.session.pending else "ready"
+        if self.roster.contacts[peer].presence == "FLN":
+            return "unavailable"
+        if self.dispatch.pending is not None:
+            return "opening" if self.dispatch.pending[1] == peer else "waiting"
+        return "idle" if len(self.sessions) < 16 else "waiting"
+
     def can_send(self, peer):
         peer = address(peer)
         if not self.online or not self.dispatch.eligible(peer):

@@ -1,0 +1,281 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from concurrent.futures import Future
+
+from telegram_bot import TelegramBot, TelegramError
+from telegram_bridge import Binding, TelegramBridge, TelegramLedger
+from client_runtime import ClientRuntime, RuntimeOperationError, EventGap
+from connection_manager import ConnectionManager
+from msn_client import ContactView
+from test_client_runtime import Stub, configs, wait_for, ACCOUNT, PEER
+
+BOT, USER = 12345, 98765
+TOKEN = "12345:synthetic-test-token"
+DEST = ("crosstalk", ACCOUNT, PEER)
+ACTOR = "telegram:12345.98765"
+
+
+def update(ident, body="hello", user=USER, chat_type="private", **extra):
+    msg = {"from":{"id":user,"is_bot":False},"chat":{"id":user,"type":chat_type},"text":body}
+    msg.update(extra)
+    return {"update_id":ident,"message":msg}
+
+
+class Api:
+    def __init__(self):
+        self.updates = []
+        self.calls = []
+        self.fail = False
+
+    def __call__(self, method, params, timeout):
+        self.calls.append((method,params))
+        if method == "getMe":
+            result = {"id":BOT,"is_bot":True}
+        elif method == "getUpdates":
+            result = self.updates
+        elif method == "sendMessage":
+            if self.fail:
+                raise OSError("synthetic secret failure")
+            result = {"message_id":100,"chat":{"id":params["chat_id"],"type":"private"}}
+        else:
+            raise AssertionError("Unexpected method")
+        return 200,json.dumps({"ok": True,"result":result}).encode()
+
+
+class BotTests(unittest.TestCase):
+    def test_requires_identity_and_valid_private_result(self):
+        api=Api()
+        bot=TelegramBot(TOKEN,BOT,_request=api)
+        with self.assertRaises(TelegramError):
+            bot.get_updates(0)
+        bot.identify()
+        self.assertEqual(bot.send_text(USER,"hello"),100)
+        self.assertEqual(api.calls[-1],("sendMessage",{"chat_id":USER,"text":"hello"}))
+        with self.assertRaises(ValueError):
+            bot.send_text(-USER,"hello")
+        with self.assertRaises(ValueError):
+            TelegramBot(TOKEN,BOT+1)
+
+    def test_bad_updates_never_advance(self):
+        api=Api()
+        bot=TelegramBot(TOKEN,BOT,_request=api)
+        bot.identify()
+        for updates in ([{"update_id":True}], [{"update_id":1},{"update_id":1}], [{}]):
+            api.updates=updates
+            with self.assertRaises(TelegramError):
+                bot.get_updates(0)
+
+    def test_tls_hostname_and_redirect_not_followed(self):
+        import ssl
+        with patch("telegram_bot.http.client.HTTPSConnection") as conn:
+            response=conn.return_value.getresponse.return_value
+            response.status=302
+            response.read.return_value=b'{"ok":true,"result":{"id":12345,"is_bot":true}}'
+            with self.assertRaises(TelegramError):
+                TelegramBot(TOKEN,BOT).identify()
+            conn.assert_called_once()
+            self.assertEqual(conn.call_args.args,("api.telegram.org",443))
+            context=conn.call_args.kwargs["context"]
+            self.assertEqual(context.verify_mode,ssl.CERT_REQUIRED)
+            self.assertTrue(context.check_hostname)
+            conn.return_value.close.assert_called_once()
+
+    def test_transport_exception_does_not_expose_token(self):
+        def failure(*a):
+            raise OSError(TOKEN)
+        with self.assertRaises(TelegramError) as ctx:
+            TelegramBot(TOKEN,BOT,_request=failure).identify()
+        self.assertNotIn(TOKEN,str(ctx.exception))
+
+
+class BridgeClient(Stub):
+    def __init__(self,*a,**kw):
+        super().__init__(*a,**kw)
+        self.ready=False
+    def contacts(self):
+        self.check()
+        return (ContactView(PEER,"Nick","NLN",PEER in self.allowed,PEER in self.allowed),)
+    def chat_state(self,peer):
+        self.check()
+        if peer not in self.allowed:
+            return "unavailable"
+        return "ready" if self.ready else "idle"
+    def open_chat(self,peer):
+        super().open_chat(peer)
+        self.ready=True
+
+
+class BridgeTests(unittest.TestCase):
+    def setUp(self):
+        folder=tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path=Path(folder.name)/"telegram.sqlite"
+        primary,backup=configs()
+        self.clients=[]
+        def factory(*a,**kw):
+            c=BridgeClient(*a,**kw)
+            self.clients.append(c)
+            return c
+        self.runtime=ClientRuntime(primary,backup,outbox_path=Path(folder.name)/"outbox.sqlite",
+                    _manager_factory=lambda p,b:ConnectionManager(p,b,_client_factory=factory)).start()
+        self.addCleanup(self.runtime.shutdown)
+        wait_for(lambda:self.runtime.snapshot().state=="offline")
+        self.api=Api()
+        self.binding=Binding(USER,*DEST,receive=True)
+
+    def bridge(self,bindings=None):
+        bridge=TelegramBridge(self.runtime,TelegramBot(TOKEN,BOT,_request=self.api),
+                              self.path,[self.binding] if bindings is None else bindings)
+        self.addCleanup(bridge.close)
+        return bridge.start()
+
+    def grant(self):
+        self.runtime.grant_actor(ACTOR,*DEST).result(5)
+
+    def online(self):
+        ref=self.runtime.connect("crosstalk",password="fixture",allow_legacy_tcp=True).result(5)
+        wait_for(lambda:self.runtime.snapshot().state=="online")
+        return ref
+
+    def test_authorized_updates_dedup_and_actual_runtime_dispatch(self):
+        self.grant()
+        b=self.bridge()
+        self.api.updates=[update(1)]
+        self.assertEqual(b.poll_updates(),1)
+        self.assertEqual(b.ledger.offset(),2)
+        self.assertEqual(b.poll_updates(),0)
+        self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),1)
+        self.assertFalse(self.clients)
+        self.online()
+        b.dispatch_pending() # opens chat
+        b.dispatch_pending() # sends via durable job
+        wait_for(lambda:self.runtime.list_jobs(ACTOR).result(5)[0].status=="sent")
+        b.dispatch_pending()
+        self.assertEqual([x for x in self.clients[0].calls if x[0]=="send"],[("send",PEER)])
+        b.close()
+        b=self.bridge()
+        self.assertEqual(b.ledger.offset(),2)
+        self.assertEqual(b.poll_updates(),0)
+
+    def test_denied_group_bot_command_and_spoofed_chat(self):
+        self.grant()
+        b=self.bridge()
+        self.api.updates=[update(1,user=USER+1),update(2,chat_type="group"),
+                          update(3,**{"from":{"id":USER,"is_bot":True}}),update(4,body="/start"),
+                          update(5,**{"chat":{"id":USER+1,"type":"private"}}),
+                          update(6,body="x"*1500),update(7,sender_chat={"id":USER})]
+        self.assertEqual(b.poll_updates(),0)
+        self.assertEqual(b.ledger.offset(),8)
+        self.assertEqual(self.runtime.list_jobs(ACTOR).result(5),())
+
+    def test_no_grant_and_revocation(self):
+        b=self.bridge()
+        self.api.updates=[update(1)]
+        self.assertEqual(b.poll_updates(),0)
+        self.grant()
+        self.api.updates=[update(2)]
+        self.assertEqual(b.poll_updates(),1)
+        self.runtime.revoke_actor(ACTOR,*DEST).result(5)
+        self.online()
+        b.dispatch_pending()
+        self.assertFalse(any(c[0]=="send" for c in self.clients[0].calls))
+        self.assertEqual(self.runtime.list_jobs(ACTOR).result(5)[0].status,"cancelled")
+
+    def test_transient_enqueue_failure_does_not_ack_update(self):
+        self.grant()
+        b=self.bridge()
+        self.api.updates=[update(1)]
+        with patch.object(self.runtime,"enqueue_job",side_effect=RuntimeOperationError("runtime_busy")):
+            with self.assertRaises(RuntimeOperationError):
+                b.poll_updates()
+        self.assertEqual(b.ledger.offset(),0)
+        self.assertEqual(b.poll_updates(),1)
+
+    def emit(self,body):
+        self.clients[0].events=[("message",PEER,"Nickname",body)]
+        wait_for(lambda:any(e.kind=="message" and e.data[-1]==body for e in self.runtime.events().records))
+
+    def test_msn_to_telegram_only_authorized_private_binding(self):
+        self.grant()
+        b=self.bridge()
+        self.online()
+        self.emit("incoming")
+        self.assertEqual(b.forward_messages(),1)
+        self.assertEqual(b.forward_messages(),0)
+        self.assertEqual([p for m,p in self.api.calls if m=="sendMessage"],
+                         [{"chat_id":USER,"text":"incoming"}])
+        self.runtime.revoke_actor(ACTOR,*DEST).result(5)
+        self.emit("revoked")
+        self.assertEqual(b.forward_messages(),0)
+        self.assertEqual(len([m for m,p in self.api.calls if m=="sendMessage"]),1)
+
+    def test_receive_requires_separate_binding_optin(self):
+        self.grant(); b=self.bridge([Binding(USER,*DEST,receive=False)]); self.online()
+        self.emit("incoming")
+        self.assertEqual(b.forward_messages(),0)
+        self.assertFalse(any(m=="sendMessage" for m,p in self.api.calls))
+
+    def test_start_does_not_forward_previous_history(self):
+        self.grant(); self.online()
+        self.emit("old history")
+        b=self.bridge()
+        self.assertEqual(b.forward_messages(),0)
+        self.emit("new message")
+        self.assertEqual(b.forward_messages(),1)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],["new message"])
+
+    def test_event_gap_stops_instead_of_silent_replay(self):
+        self.grant(); b=self.bridge()
+        cursor=b.cursor
+        with patch.object(self.runtime,"events",side_effect=EventGap(10,20)):
+            with self.assertRaises(EventGap):
+                b.forward_messages()
+        self.assertEqual(b.cursor,cursor)
+        self.assertFalse(any(m=="sendMessage" for m,p in self.api.calls))
+
+    def test_ambiguous_telegram_send_never_repeated(self):
+        self.grant(); b=self.bridge(); self.online()
+        self.emit("unconfirmed")
+        self.api.fail=True
+        with self.assertRaises(TelegramError):
+            b.forward_messages()
+        self.api.fail=False
+        self.assertEqual(b.forward_messages(),0)
+        self.assertEqual(b.ledger.db.execute("SELECT status FROM forwards").fetchone()[0],"unknown")
+        self.assertEqual(len([m for m,p in self.api.calls if m=="sendMessage"]),1)
+
+    def test_cursor_crash_window_receives_same_update_without_duplicate_job(self):
+        self.grant(); b=self.bridge()
+        self.api.updates=[update(1)]
+        with patch.object(b.ledger,"advance",side_effect=OSError("fixture disk error")):
+            with self.assertRaises(OSError):
+                b.poll_updates()
+        self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),1)
+        self.assertEqual(b.ledger.offset(),0)
+        b.poll_updates()
+        self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),1)
+
+    def test_no_ambiguous_bindings_and_exclusive_ledger(self):
+        with self.assertRaises(ValueError):
+            self.bridge([self.binding,Binding(USER+1,*DEST)])
+        b=self.bridge()
+        with self.assertRaises(sqlite3.OperationalError):
+            TelegramLedger(self.path,BOT)
+        b.close()
+        with self.assertRaises(ValueError):
+            TelegramLedger(self.path,BOT+1)
+        ledger=TelegramLedger(self.path,BOT)
+        try:
+            self.assertTrue(ledger.reserve("fixture",1,USER))
+        finally:
+            ledger.close()
+        ledger=TelegramLedger(self.path,BOT)
+        try:
+            self.assertFalse(ledger.reserve("fixture",1,USER))
+            self.assertEqual(ledger.db.execute("SELECT status FROM forwards").fetchone()[0],"unknown")
+        finally:
+            ledger.close()

@@ -1,0 +1,101 @@
+"""Telegram HTTPS Bot API: fixed host, bounded input, no token in errors."""
+import http.client
+import json
+import re
+import ssl
+
+
+class TelegramError(RuntimeError):
+    def __init__(self, code=0, retry_after=0):
+        self.code = code
+        self.retry_after = retry_after
+        super().__init__("Telegram request failed")
+
+
+def positive_id(value):
+    return type(value) is int and 0 < value < 2**53
+
+
+class TelegramBot:
+    def __init__(self, token, expected_bot_id, *, _request=None):
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9]{1,20}:[A-Za-z0-9_-]{1,200}", token):
+            raise ValueError("Invalid Telegram token format")
+        if not positive_id(expected_bot_id) or int(token.split(":", 1)[0]) != expected_bot_id:
+            raise ValueError("Token does not match configured bot ID")
+        self._token = token
+        self.expected_bot_id = expected_bot_id
+        self._request = _request or self._https
+        self._verified = False
+
+    def _https(self, method, params, timeout):
+        conn = http.client.HTTPSConnection("api.telegram.org", 443, timeout=timeout,
+                                           context=ssl.create_default_context())
+        try:
+            conn.request("POST", "/bot"+self._token+"/"+method,
+                         body=json.dumps(params, ensure_ascii=False).encode("utf-8"),
+                         headers={"Content-Type": "application/json", "Connection": "close"})
+            response = conn.getresponse()
+            return response.status, response.read(4*1024*1024+1)
+        finally:
+            conn.close()
+
+    def _call(self, method, params, timeout):
+        try:
+            status, raw = self._request(method, params, timeout)
+            if not isinstance(raw, bytes) or len(raw) > 4*1024*1024:
+                raise TelegramError()
+            obj = json.loads(raw)
+            if not isinstance(obj, dict):
+                raise TelegramError()
+            if status != 200 or obj.get("ok") is not True:
+                details = obj.get("parameters")
+                delay = details.get("retry_after", 0) if isinstance(details, dict) else 0
+                delay = delay if type(delay) is int and 0 <= delay <= 86400 else 0
+                raise TelegramError(status if type(status) is int else 0, delay)
+            return obj["result"]
+        except TelegramError:
+            raise
+        except Exception:
+            # http.client exceptions can include the URL (which has the token).
+            raise TelegramError() from None
+
+    def identify(self):
+        result = self._call("getMe", {}, 15)
+        if (not isinstance(result, dict) or result.get("is_bot") is not True
+                or type(result.get("id")) is not int or result["id"] != self.expected_bot_id):
+            raise TelegramError()
+        self._verified = True
+        return self.expected_bot_id
+
+    def get_updates(self, offset, *, timeout=5):
+        if not self._verified:
+            raise TelegramError()
+        if type(offset) is not int or not 0 <= offset < 2**53 or type(timeout) is not int or not 1 <= timeout <= 30:
+            raise ValueError("Invalid polling parameters")
+        result = self._call("getUpdates", {"offset":offset,"timeout":timeout,"limit":50,
+                                          "allowed_updates":["message"]}, timeout+10)
+        if not isinstance(result, list) or len(result) > 50:
+            raise TelegramError()
+        ids = set()
+        for item in result:
+            if not isinstance(item, dict):
+                raise TelegramError()
+            ident = item.get("update_id")
+            if type(ident) is not int or not 0 <= ident < 2**53-1 or ident in ids:
+                raise TelegramError()
+            ids.add(ident)
+        return sorted(result, key=lambda x:x["update_id"])
+
+    def send_text(self, user_id, text):
+        if not self._verified:
+            raise TelegramError()
+        if (not positive_id(user_id) or not isinstance(text, str) or not text
+                or len(text) > 4096 or len(text.encode("utf-16-le"))//2 > 4096):
+            raise ValueError("Invalid Telegram destination or message")
+        result = self._call("sendMessage", {"chat_id":user_id,"text":text}, 15)
+        if (not isinstance(result, dict) or not positive_id(result.get("message_id"))
+                or not isinstance(result.get("chat"), dict)
+                or result["chat"].get("type") != "private"
+                or type(result["chat"].get("id")) is not int or result["chat"]["id"] != user_id):
+            raise TelegramError()
+        return result["message_id"]

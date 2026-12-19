@@ -196,6 +196,9 @@ class ClientRuntime:
     def contacts(self, ref):
         return self._submit("contacts", self._ref(ref))
 
+    def chat_state(self, ref, peer):
+        return self._submit("chat_state", self._ref(ref), address(peer))
+
     def open_chat(self, ref, peer):
         return self._submit("open_chat", self._ref(ref), address(peer))
 
@@ -237,6 +240,14 @@ class ClientRuntime:
     # for grants/dispatch. Connection IDs are not authorization tokens.
     def grant_actor(self, actor, provider, account, peer):
         return self._outbox_submit("grant", actor_id(actor), *self._route(provider, account, peer))
+
+    def actor_granted(self, actor, provider, account, peer):
+        return self._outbox_submit("granted", actor_id(actor), *self._route(provider, account, peer))
+
+    def pending_jobs(self, actor, limit=100):
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Invalid job list limit")
+        return self._outbox_submit("pending_jobs", actor_id(actor), limit)
 
     def revoke_actor(self, actor, provider, account, peer):
         return self._outbox_submit("revoke", actor_id(actor), *self._route(provider, account, peer))
@@ -302,9 +313,9 @@ class ClientRuntime:
             elif name in ("disconnect", "set_allowed_peers"):
                 self._publish(getattr(manager, name)(*args))
                 result = None
-            elif name in ("contacts", "open_chat"):
+            elif name in ("contacts", "open_chat", "chat_state"):
                 result = getattr(manager, name)(*args)
-            elif name in ("grant", "revoke", "enqueue", "status", "list_jobs", "cancel"):
+            elif name in ("grant", "granted", "revoke", "enqueue", "status", "list_jobs", "pending_jobs", "cancel"):
                 result = getattr(self._outbox, name)(*args)
             elif name == "dispatch_job":
                 result = self._dispatch_job(manager, *args)

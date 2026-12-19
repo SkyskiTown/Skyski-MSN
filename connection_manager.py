@@ -174,6 +174,9 @@ class ConnectionManager:
                 self._finish(ref, client.last_close_events)
             raise
 
+    def chat_state(self, ref, peer):
+        return self._require(ref).chat_state(peer)
+
     def can_send(self, ref, peer):
         return self._require(ref).can_send(peer)
 
