@@ -1,0 +1,29 @@
+name: Direct MSN client offline tests
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Compile client
+        run: python -m compileall -q crosstalk.py passport_twn.py msnp_connect.py msnp_dispatch.py msnp_login.py msnp_roster.py msnp_session.py msnp_transport.py msnp_wire.py tests
+      - name: Run offline tests (no real accounts)
+        run: python -m unittest discover -s tests -v

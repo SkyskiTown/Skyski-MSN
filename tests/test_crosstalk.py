@@ -1,0 +1,246 @@
+"""Independent raw-wire fixtures derived from the pinned mirror, not live tests."""
+import socket
+import unittest
+
+from crosstalk import CrossTalkClient, AUTH_ENDPOINT, DISPATCH_HOST
+from msnp_transport import WireConnection
+from msnp_wire import ProtocolError, Decoder, Frame, read_text
+from passport_twn import TicketError, parse_ticket
+
+# Public-looking documentation-free example only: sockets are injected,
+# never passed to a system network connector.
+IP = "8.8.4.4"
+ACCOUNT = "bot@example.invalid"
+PEER = "peer@example.invalid"
+CHALLENGE = "ct=1,rver=1,wp=FS_40SEC_0_COMPACT,lc=1,id=1"
+TOKEN = "fixture_0opaque-ticket"
+CVR = b"CVR 2 0.1.0 0.1.0 1.0.0000 https://invalid.invalid/downloads https://invalid.invalid/compat\r\n"
+VER = b"VER 1 MSNP9\r\n"
+
+
+class DirectTests(unittest.TestCase):
+    def setUp(self):
+        self.sockets = {}
+        self.connected = []
+        self.auth = []
+        self.auth_result = (200, ["Passport1.4da-status=success,from-PP='" + TOKEN + "'"])
+        for port in (1863, 1864, 1865):
+            client, server = socket.socketpair()
+            server.settimeout(1)
+            self.sockets[port] = client, server
+            self.addCleanup(client.close)
+            self.addCleanup(server.close)
+        self.client = self.make_client()
+        self.addCleanup(self.client.close)
+
+    def make_client(self, **kw):
+        def connect(profile, destination, **kwargs):
+            host, port = profile.destination(destination)
+            self.assertEqual(host, IP)
+            self.assertTrue(kwargs["allow_legacy_tcp"])
+            self.connected.append(port)
+            return WireConnection(self.sockets[port][0], timeout=1)
+
+        def https(host, path, authorization, timeout):
+            self.auth.append((host, path, authorization))
+            return self.auth_result
+
+        return CrossTalkClient(ACCOUNT, allow_legacy_tcp=True,
+                               confirmed_auth_endpoint=AUTH_ENDPOINT, allowed_peers=[PEER],
+                               _resolve_host=lambda host: [IP] if host == DISPATCH_HOST else [],
+                               _connect=connect, _https_request=https, **kw)
+
+    def feed(self, port, data):
+        self.sockets[port][1].sendall(data)
+
+    def expect(self, port, expected):
+        received = b""
+        sock = self.sockets[port][1]
+        while len(received) < len(expected):
+            data = sock.recv(len(expected)-len(received))
+            self.assertTrue(data, "Unexpected EOF")
+            received += data
+        self.assertEqual(received, expected)
+
+    def handshake(self, redirect=None):
+        self.feed(1863, VER + CVR + (redirect if redirect is not None else
+                  f"XFR 3 NS {IP}:1864 0 {IP}:1863\r\n".encode()))
+        self.feed(1864, VER + CVR + f"USR 3 TWN S {CHALLENGE}\r\n".encode() +
+                  f"USR 4 OK {ACCOUNT} 测试用户 1 0\r\n".encode())
+
+    def ready(self):
+        self.handshake()
+        self.client.login("fake-password")
+        self.assertEqual(self.connected, [1863, 1864])
+        self.assertEqual(len(self.auth), 1)
+        self.assertIn(",pwd=fake-password,"+CHALLENGE, self.auth[0][2])
+        for port in (1863, 1864):
+            self.expect(port, b"VER 1 MSNP9 CVR0\r\nCVR 2 0x0409 win 10.0 i386 SkyskiMSN 0.1.0 SkyskiMSN "+ACCOUNT.encode()+b"\r\nUSR 3 TWN I "+ACCOUNT.encode()+b"\r\n")
+        self.expect(1864, f"USR 4 TWN S {TOKEN}\r\nSYN 5 0\r\n".encode())
+        self.feed(1864, f"SYN 5 1 1 1\r\nGTC A\r\nBLP AL\r\nLSG 0 Other%20Contacts 0\r\nLST {PEER} 好友 3 0\r\nCHG 6 NLN 0\r\nILN 6 NLN {PEER} 好友 0\r\n".encode())
+        events = []
+        for _ in range(7):
+            events.extend(self.client.poll())
+        self.expect(1864, b"CHG 6 NLN 0\r\n")
+        self.assertTrue(self.client.online)
+        self.assertIn(("online",), events)
+        self.assertIn(("presence", PEER, "NLN"), events)
+
+    def outgoing(self):
+        self.client.open_chat(PEER)
+        self.expect(1864, b"XFR 7 SB\r\n")
+        self.feed(1864, f"XFR 7 SB {IP}:1865 CKI fixture-sb-ticket\r\n".encode())
+        self.client.poll()
+        self.expect(1865, f"USR 1 {ACCOUNT} fixture-sb-ticket\r\n".encode())
+        self.feed(1865, f"USR 1 OK {ACCOUNT} Bot\r\nCAL 2 RINGING 123\r\nJOI {PEER} 好友\r\n".encode())
+        self.client.poll()
+        self.expect(1865, f"CAL 2 {PEER}\r\n".encode())
+        self.client.poll()
+        self.assertEqual(self.client.poll(), [("ready", PEER)])
+
+    def test_full_direct_message_and_ack(self):
+        self.ready()
+        self.outgoing()
+        ident, events = self.client.send_text(PEER, "你好")
+        self.assertEqual((ident, events), ("3", []))
+        body = b"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + "你好".encode()
+        self.expect(1865, f"MSG 3 A {len(body)}\r\n".encode()+body)
+        self.feed(1865, b"ACK 3\r\n" + f"MSG {PEER} 好友 {len(body)}\r\n".encode()+body)
+        self.assertEqual(self.client.poll(), [("sent", PEER, "3")])
+        self.assertEqual(self.client.poll(), [("message", PEER, "好友", "你好")])
+
+    def test_incoming_and_revocation(self):
+        self.ready()
+        self.feed(1864, f"RNG 123 {IP}:1865 CKI fixture-rng {PEER} Nick\r\n".encode())
+        self.client.poll()
+        self.expect(1865, f"ANS 1 {ACCOUNT} fixture-rng 123\r\n".encode())
+        self.feed(1865, f"IRO 1 1 1 {PEER} Nick\r\nANS 1 OK\r\n".encode())
+        self.client.poll()
+        self.assertEqual(self.client.poll(), [("ready", PEER)])
+        self.assertEqual(self.client.set_allowed_peers([]), [("closed", PEER)])
+        with self.assertRaises(PermissionError):
+            self.client.send_text(PEER, "do not send")
+
+    def test_unauthorized_invitation_never_connects(self):
+        self.ready()
+        self.client.set_allowed_peers([])
+        self.feed(1864, f"RNG 123 {IP}:1865 CKI fixture-rng {PEER} Nick\r\n".encode())
+        self.client.poll()
+        self.assertEqual(self.connected, [1863, 1864])
+
+    def test_wrong_redirect_never_authenticates(self):
+        self.handshake(f"XFR 3 NS {IP}:1865 0 {IP}:1863\r\n".encode())
+        with self.assertRaises(ProtocolError):
+            self.client.login("fake")
+        self.assertEqual(self.connected, [1863])
+        self.assertFalse(self.auth)
+
+    def test_unapproved_address_never_authenticates(self):
+        self.handshake(b"XFR 3 NS 127.0.0.1:1864 0 127.0.0.1:1863\r\n")
+        with self.assertRaises(ProtocolError):
+            self.client.login("fake")
+        self.assertEqual(self.connected, [1863])
+        self.assertFalse(self.auth)
+
+    def test_auth_rejection_is_one_attempt(self):
+        self.auth_result = (401, [])
+        self.handshake()
+        with self.assertRaises(TicketError):
+            self.client.login("fake")
+        with self.assertRaises(ProtocolError):
+            self.client.login("fake")
+        self.assertEqual(len(self.auth), 1)
+        self.assertIsNone(self.client.ns)
+
+    def test_disconnect_preserves_unknown_delivery(self):
+        self.ready()
+        self.outgoing()
+        self.client.send_text(PEER, "maybe delivered")
+        self.sockets[1864][1].close()
+        with self.assertRaises(ProtocolError):
+            self.client.poll()
+        self.assertIn(("unknown", PEER, "3"), self.client.last_close_events)
+        self.assertFalse(self.client.online)
+
+    def test_wrong_peer_closes_switchboard(self):
+        self.ready()
+        self.outgoing()
+        self.feed(1865, b"JOI unwanted@example.invalid Other\r\n")
+        self.assertEqual(self.client.poll(), [("closed", PEER)])
+        self.assertTrue(self.client.online)
+
+
+class RegressionTests(unittest.TestCase):
+    def test_mirror_ticket_and_duplicate_status(self):
+        self.assertEqual(parse_ticket("Passport1.4da-status=success,from-PP='opaque-token'"), "opaque-token")
+        with self.assertRaises(TicketError):
+            parse_ticket("Passport1.4da-status=failed,da-status=success,from-PP='opaque-token'")
+
+    def test_duplicate_content_type(self):
+        payload = b"Content-Type: text/plain\r\nContent-Type: text/html\r\n\r\nhello"
+        self.assertIsNone(read_text(Frame("MSG", (), payload)))
+
+    def test_utf8_nickname(self):
+        f = Decoder().feed("LST peer@example.invalid 好友 3 0\r\n".encode())[0]
+        self.assertEqual(f.args[1], "好友")
+
+    def test_legacy_opt_in_and_auth_confirmation(self):
+        with self.assertRaises(PermissionError):
+            CrossTalkClient(ACCOUNT)
+        with self.assertRaises(PermissionError):
+            CrossTalkClient(ACCOUNT, allow_legacy_tcp=True, confirmed_auth_endpoint="https://evil.invalid/login2.srf")
+        with self.assertRaises(ValueError):
+            CrossTalkClient(ACCOUNT, allow_legacy_tcp=True, confirmed_auth_endpoint=AUTH_ENDPOINT,
+                            approved_redirect_ips=["192.168.1.1"])
+
+    def test_tls_default_verifies_certificate_and_hostname(self):
+        import ssl
+        from unittest.mock import patch
+        from passport_twn import PassportTicketProvider
+        with patch("passport_twn.http.client.HTTPSConnection") as https:
+            conn = https.return_value
+            conn.getresponse.return_value.status = 200
+            conn.getresponse.return_value.headers.get_all.return_value = [
+                "Passport1.4da-status=success,from-PP='fixture-ticket'"]
+            provider = PassportTicketProvider(AUTH_ENDPOINT, approved_host="ctas.login.ugnet.xyz")
+            self.assertEqual(provider.get_ticket(ACCOUNT, "fake", CHALLENGE), "fixture-ticket")
+            context = https.call_args.kwargs["context"]
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(context.check_hostname)
+            self.assertEqual(https.call_args.args, ("ctas.login.ugnet.xyz", 443))
+            conn.close.assert_called_once()
+
+    def test_fragmentation_raw_unicode(self):
+        import random
+        data = f"NLN NLN {PEER} 好友 0\r\nQNG\r\n".encode()
+        for seed in range(64):
+            rng = random.Random(seed)
+            decoder = Decoder()
+            frames = []
+            pos = 0
+            while pos < len(data):
+                n = rng.randint(1, 12)
+                frames.extend(decoder.feed(data[pos:pos+n]))
+                pos += n
+            decoder.finish()
+            self.assertEqual([f.command for f in frames], ["NLN", "QNG"])
+
+    def test_invalid_utf8_rejects_terminal_controls(self):
+        for raw in [b"LST a@b \xff 3 0\r\n", b"ACK 1\x1b\r\n"]:
+            with self.assertRaises(ProtocolError):
+                Decoder().feed(raw)
+        for payload in [b"Content-Type: text/plain\r\n\r\n\x1b",
+                        b"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n!!!"]:
+            self.assertIsNone(read_text(Frame("MSG", (), payload)))
+
+    def test_qng_without_interval(self):
+        from msnp_roster import Roster
+        roster = Roster()
+        roster.state = "online"
+        roster.ping()
+        self.assertEqual(roster.handle(Frame("QNG", ())), [("pong", 60)])
+
+    def test_frame_repr_does_not_expose_payload_or_ticket(self):
+        f = Frame("USR", ("1", "fixture-secret"), b"private")
+        self.assertNotIn("fixture-secret", repr(f))
+        self.assertNotIn("private", repr(f))
