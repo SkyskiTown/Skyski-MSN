@@ -75,7 +75,13 @@ class OutboxTests(unittest.TestCase):
         items=self.store.pending_telegram_jobs(REF,123)
         self.assertEqual([(j.actor,j.request_id) for j in items],
                          [(actors[0],"second"),(actors[0],"route-0")])
-        with patch("outbox.time.time",return_value=items[0].created_at+TELEGRAM_OUTBOUND_TTL):
+        # Individual transactions can cross a wall-clock second, especially
+        # on slower Windows CI runners. Test the exact last expiry boundary.
+        cutoff=max(j.created_at for j in items)+TELEGRAM_OUTBOUND_TTL
+        with patch("outbox.time.time",return_value=cutoff-1):
+            self.assertEqual({j.id for j in self.store.pending_telegram_jobs(REF,123)},
+                             {j.id for j in items if j.created_at+TELEGRAM_OUTBOUND_TTL==cutoff})
+        with patch("outbox.time.time",return_value=cutoff):
             self.assertEqual(self.store.pending_telegram_jobs(REF,123),())
 
     def test_idempotent_request_and_conflicting_reuse(self):
