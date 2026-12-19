@@ -3,6 +3,8 @@ import http.client
 import json
 import os
 import socket
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import tempfile
 from threading import Event,Thread
@@ -86,7 +88,7 @@ class UnifiedTests(unittest.TestCase):
         if email:
             wait_for(lambda:h.adapter_status()["email"]=="running")
         if telegram:
-            expected=("running","failed","recovering") if recovering else ("running","failed")
+            expected=("running","failed","recovering","cursor_review") if recovering else ("running","failed","cursor_review")
             wait_for(lambda:h.adapter_status()["telegram"] in expected)
         web=ManagementFixture(h)
         self.addCleanup(web.close)
@@ -290,6 +292,29 @@ class UnifiedTests(unittest.TestCase):
         self.connect(h,w)
         wait_for(lambda:h.runtime.job_status(EMAIL_ACTOR,job).result(3).status=="sent")
         self.assertEqual([c.provider for c in self.clients],["crosstalk"])
+
+    def test_ambiguous_legacy_cursor_pauses_telegram_and_reports_safe_status(self):
+        from outbox import _private_file
+        self.path.mkdir(mode=0o700)
+        dbpath=self.path/"telegram.sqlite"
+        _private_file(dbpath)
+        with closing(sqlite3.connect(dbpath)) as db, db:
+            db.execute("PRAGMA application_id=1397575252")
+            db.execute("PRAGMA user_version=1")
+            db.execute("CREATE TABLE bot_state(bot INTEGER PRIMARY KEY, offset INTEGER NOT NULL)")
+            db.execute("INSERT INTO bot_state VALUES(?,1000)",(BOT,))
+        self.api.updates=[update(5,"synthetic private text")]
+        h,w=self.host(False,True)
+        wait_for(lambda:h.adapter_status()["telegram"]=="cursor_review")
+        self.assertEqual(w.request("/healthz")[0],503)
+        status=w.post("/api/status")[1]
+        self.assertEqual(status["adapters"]["telegram"],"cursor_review")
+        self.assertNotIn("synthetic private text",str(status))
+        self.assertEqual([p["offset"] for m,p in self.api.calls if m=="getUpdates"],[0])
+        self.assertFalse([m for m,p in self.api.calls if m=="sendMessage"])
+        self.connect(h,w)
+        self.assertEqual([c.provider for c in self.clients],["crosstalk"])
+        self.assertEqual(h.runtime.list_jobs(TG_ACTOR).result(5),())
 
     def test_telegram_startup_recovers_without_restarting_host(self):
         available=Event()

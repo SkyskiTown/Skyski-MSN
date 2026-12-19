@@ -7,6 +7,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import tempfile
+import time
 from threading import Event
 import sys
 
@@ -170,6 +171,12 @@ def check(chromium,screenshot=None):
                         expect(page.locator("#password")).to_have_value("")
                         expect(page.locator("#events")).not_to_contain_text("secret error")
                         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"),"login diagnostic mobile overflow"
+                        # The live adapter must pause on a suspicious
+                        # server-dated update, and the UI must explain why.
+                        fake.updates=[update(3,"clock fixture",date=int(time.time())+3600)]
+                        expect(page.locator("#adapters")).to_contain_text("Telegram 游标待检查",timeout=10000)
+                        assert host.adapter_status()["telegram"]=="cursor_review"
+                        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"),"cursor diagnostic mobile overflow"
                         page.get_by_role("button",name="锁定界面").click()
                         expect(page.locator("#unlock")).to_be_visible()
                         expect(page.locator("#events")).to_be_empty()

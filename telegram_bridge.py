@@ -12,6 +12,12 @@ from telegram_bot import TelegramError, positive_id, valid_message
 from identity_book import Identity, IdentityBook, BindingDenied, binding_token
 
 
+class TelegramCursorReview(RuntimeError):
+    """A stale/legacy cursor cannot safely distinguish old and new updates."""
+    def __init__(self):
+        super().__init__("Telegram update cursor needs administrator review")
+
+
 @dataclass(frozen=True)
 class Binding:
     user_id: int
@@ -37,12 +43,18 @@ class Binding:
 
 class TelegramLedger:
     """A separate private SQLite DB; one active worker per canonical path."""
-    def __init__(self, path, bot_id):
+    # Telegram retains updates for at most 24 hours and may assign a random
+    # update_id after a week without updates. Stop using a positive offset
+    # well before that boundary, even if the worker has been offline.
+    CURSOR_TTL=48*60*60
+
+    def __init__(self, path, bot_id, *, _clock=time.time):
         if not positive_id(bot_id):
             raise ValueError("Invalid bot ID")
         path = Path(path).expanduser().resolve()
         owner = path.with_name(path.name+".owner.sqlite")
         self._lock = self.db = None
+        self._clock=_clock
         try:
             _private_file(owner)
             self._lock = sqlite3.connect(owner, timeout=0, isolation_level=None)
@@ -63,10 +75,15 @@ class TelegramLedger:
                 row = self.db.execute("SELECT bot FROM bot_state").fetchone()
                 if row is not None and row[0] != bot_id:
                     raise ValueError("Telegram ledger belongs to a different bot")
-                self.db.execute("INSERT OR IGNORE INTO bot_state VALUES(?,0)", (bot_id,))
+                self.db.execute("INSERT OR IGNORE INTO bot_state(bot,offset) VALUES(?,0)", (bot_id,))
                 schema=self.db.execute("PRAGMA user_version").fetchone()[0]
-                if schema not in (0,1):
+                if schema not in (0,1,2):
                     raise ValueError("Unsupported Telegram ledger schema")
+                if schema<2:
+                    # No invented timestamp for a pre-upgrade cursor. The
+                    # first poll probes without acknowledging any updates.
+                    self.db.execute("ALTER TABLE bot_state ADD COLUMN observed_at INTEGER")
+                    self.db.execute("ALTER TABLE bot_state ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0")
                 migrate=schema==0 and self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='forwards'").fetchone()
                 if migrate:
                     self.db.execute("ALTER TABLE forwards RENAME TO forwards_v0")
@@ -77,7 +94,7 @@ class TelegramLedger:
                 if migrate:
                     self.db.execute("INSERT INTO forwards SELECT * FROM forwards_v0")
                     self.db.execute("DROP TABLE forwards_v0")
-                self.db.execute("PRAGMA user_version=1")
+                self.db.execute("PRAGMA user_version=2")
                 self.db.execute("UPDATE forwards SET status='unknown' WHERE status='dispatching'")
             self.bot_id = bot_id
         except BaseException:
@@ -87,9 +104,81 @@ class TelegramLedger:
     def offset(self):
         return self.db.execute("SELECT offset FROM bot_state WHERE bot=?", (self.bot_id,)).fetchone()[0]
 
+    def _cursor(self):
+        return self.db.execute("SELECT offset,observed_at,epoch FROM bot_state WHERE bot=?",
+                               (self.bot_id,)).fetchone()
+
+    def poll_cursor(self):
+        """Read plan only: never acknowledge a possibly obsolete offset."""
+        offset,seen,_=self._cursor()
+        now=int(self._clock())
+        if seen is None:
+            return (0,"legacy") if offset else (0,"current")
+        if now<seen:
+            raise TelegramCursorReview()
+        if now-seen>=self.CURSOR_TTL:
+            return 0,"expired"
+        return offset,"current"
+
+    def accept_batch(self, mode, updates):
+        """Commit an epoch/observation before any external side effects.
+
+        A non-destructive zero-offset probe avoids silently acknowledging
+        a newly assigned lower ID. In the rare ambiguous migration or clock
+        jump case, stop rather than replay a binding, revoke or send.
+        """
+        original=self._cursor()
+        offset,seen,epoch=original
+        now=int(self._clock())
+        if seen is not None and now<seen:
+            raise TelegramCursorReview()
+        # A grossly slow local clock would make an old Telegram message
+        # appear fresh after a later clock correction. Stop before processing
+        # a genuine server-dated update that is far ahead of local time.
+        for u in updates:
+            msg=u.get("message")
+            date=msg.get("date") if isinstance(msg,dict) else None
+            if type(date) is int and date>now+300:
+                raise TelegramCursorReview()
+        reset=False
+        if mode=="legacy":
+            if any(u["update_id"]<offset for u in updates):
+                raise TelegramCursorReview()
+            reset=not updates
+        elif mode=="expired":
+            # With a correct clock, old acknowledged/unacknowledged updates
+            # have expired on Telegram. Guard against a forward clock jump
+            # by requiring fresh server message dates before changing epoch.
+            for u in updates:
+                msg=u.get("message")
+                date=msg.get("date") if isinstance(msg,dict) else None
+                if type(date) is not int or not seen+24*60*60<=date<=now+300:
+                    raise TelegramCursorReview()
+            reset=True
+        elif mode!="current":
+            raise ValueError("Invalid cursor mode")
+        if reset:
+            offset=0
+            epoch+=1
+            seen=None
+        if any(u["update_id"]>=offset for u in updates):
+            # Record before enqueue, not just when advancing the offset:
+            # a crash between enqueue and advance must keep the same epoch.
+            seen=now
+        if (offset,seen,epoch)!=original:
+            with self.db:
+                self.db.execute("UPDATE bot_state SET offset=?,observed_at=?,epoch=? WHERE bot=?",
+                                (offset,seen,epoch,self.bot_id))
+        return offset,epoch
+
+    def request_id(self,epoch,ident):
+        # Preserve v0/v1 outbox idempotency for the initial epoch.
+        return f"tg:{self.bot_id}:{ident}" if epoch==0 else f"tg:{self.bot_id}:{epoch}:{ident}"
+
     def advance(self, offset):
         with self.db:
-            self.db.execute("UPDATE bot_state SET offset=max(offset,?) WHERE bot=?", (offset,self.bot_id))
+            self.db.execute("UPDATE bot_state SET offset=max(offset,?),observed_at=coalesce(observed_at,?) WHERE bot=?",
+                            (offset,int(self._clock()),self.bot_id))
 
     def reserve(self, generation, sequence, user_id):
         with self.db:
@@ -271,7 +360,10 @@ class TelegramBridge:
         # Avoid exposing addresses, message contents, other users or routes.
         lines=["聊天授权已启用；"+("MSN 已连接" if connected else "MSN 未连接，等待同步"),
                "最近投递："]
-        lines.extend(f"{j.request_id.rsplit(':',1)[-1]}：{names[j.status]}" for j in rows)
+        for j in rows:
+            parts=j.request_id.split(":")
+            label=f"第{parts[2]}代/{parts[3]}" if len(parts)==4 and parts[0]=="tg" else parts[-1]
+            lines.append(f"{label}：{names[j.status]}")
         if not rows:
             lines.append("暂无消息")
         incoming=self.runtime.telegram_inbox_history(actor,*binding.destination).result()
@@ -283,21 +375,26 @@ class TelegramBridge:
             lines.append("暂无消息")
         return "\n".join(lines)
 
-    def _get_updates(self,offset,stop):
+    def _get_updates(self,stop,*,retry_reads):
         # Only retry a read/long-poll; the committed offset is unchanged.
         # Direct/manual polls have a bounded short retry budget. The
         # supervised worker instead uses one attempt and exposes recovery
         # state during its interruptible backoff.
-        for attempt in range(3):
+        attempts=3 if retry_reads else 1
+        for attempt in range(attempts):
+            # Recheck cursor age before every request, not just the initial
+            # one. A suspended machine or long outage can cross the expiry
+            # boundary between attempts.
+            offset,mode=self.ledger.poll_cursor()
             try:
-                return self.bot.get_updates(offset)
+                return mode,self.bot.get_updates(offset)
             except TelegramError as exc:
-                if attempt==2 or not exc.retryable or exc.retry_after>60:
+                if attempt==attempts-1 or not exc.retryable or exc.retry_after>60:
                     raise
                 delay=max(2**attempt,exc.retry_after)
                 if stop is not None:
                     if stop.wait(delay):
-                        return []
+                        return mode,[]
                 else:
                     time.sleep(delay)
 
@@ -305,8 +402,10 @@ class TelegramBridge:
         self._require()
         if stop is not None and stop.is_set():
             return 0
-        offset = self.ledger.offset()
-        updates = self._get_updates(offset,stop) if retry_reads else self.bot.get_updates(offset)
+        mode,updates = self._get_updates(stop,retry_reads=retry_reads)
+        if stop is not None and stop.is_set():
+            return 0
+        offset,epoch = self.ledger.accept_batch(mode,updates)
         self._refresh_dynamic()
         accepted = 0
         for update in updates:
@@ -346,7 +445,7 @@ class TelegramBridge:
             if binding is not None and binding.user_id != self.bot_id:
                 try:
                     self.runtime.enqueue_job(binding.actor(self.bot_id), *binding.destination,
-                                             f"tg:{self.bot_id}:{ident}", msg[1]).result()
+                                             self.ledger.request_id(epoch,ident), msg[1]).result()
                 except RuntimeOperationError as exc:
                     # Denied actor messages are intentionally rejected, not
                     # retried later after a grant is created.

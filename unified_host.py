@@ -14,7 +14,7 @@ from client_config import ClientConfig, MAX_CONFIG_BYTES, _pairs, _no_constant
 from client_runtime import ClientRuntime, RuntimeOperationError
 from email_adapter import EmailAPI, EmailServer, EmailDispatcher
 from telegram_bot import TelegramBot, positive_id
-from telegram_bridge import Binding, TelegramBridge
+from telegram_bridge import Binding, TelegramBridge, TelegramCursorReview
 from identity_book import IdentityBook, BindingDenied
 import json
 
@@ -123,10 +123,12 @@ class UnifiedHost:
         def run():
             try:
                 fn()
+            except TelegramCursorReview:
+                self._state(name,"cursor_review")
             except Exception:
                 self._state(name,"failed")
             finally:
-                if self.adapter_status()[name]!="failed":
+                if self.adapter_status()[name] not in ("failed","cursor_review"):
                     self._state(name,"stopped")
         t = Thread(target=run,name="Skyski-"+name,daemon=False)
         self._workers.append(t)

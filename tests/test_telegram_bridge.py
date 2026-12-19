@@ -11,7 +11,7 @@ from uuid import uuid4
 from dataclasses import replace
 
 from telegram_bot import TelegramBot, TelegramError
-from telegram_bridge import Binding, TelegramBridge, TelegramLedger
+from telegram_bridge import Binding, TelegramBridge, TelegramLedger, TelegramCursorReview
 from client_runtime import ClientRuntime, RuntimeOperationError, EventGap
 from connection_manager import ConnectionManager
 from msn_client import ContactView
@@ -48,6 +48,20 @@ class Api:
         else:
             raise AssertionError("Unexpected method")
         return 200,json.dumps({"ok": True,"result":result}).encode()
+
+
+class ConfirmingApi(Api):
+    """Model the server deleting updates below each requested offset."""
+    def __init__(self):
+        super().__init__()
+        self.confirmed=[]
+
+    def __call__(self,method,params,timeout):
+        if method=="getUpdates":
+            self.confirmed.extend(u["update_id"] for u in self.updates
+                                  if u["update_id"]<params["offset"])
+            self.updates=[u for u in self.updates if u["update_id"]>=params["offset"]]
+        return super().__call__(method,params,timeout)
 
 
 class BotTests(unittest.TestCase):
@@ -619,8 +633,191 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(ledger.db.execute("SELECT status FROM forwards").fetchone()[0],"unknown")
             self.assertTrue(ledger.reserve("new",2,USER))
             ledger.finish("new",2,"rejected")
-            self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0],1)
+            self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0],2)
+            self.assertEqual(ledger.poll_cursor(),(0,"legacy"))
         finally:ledger.close()
+
+    def test_idle_week_reuses_update_id_without_acknowledging_it_early(self):
+        self.api=ConfirmingApi()
+        self.grant(); b=self.bridge()
+        now=1_800_000_000
+        b.ledger._clock=lambda:now
+        self.api.updates=[update(1000,"old message",date=now),update(1001,"another old message",date=now)]
+        self.assertEqual(b.poll_updates(),2)
+        self.assertEqual(b.ledger.offset(),1002)
+        self.assertEqual(b.poll_updates(),0)
+        self.assertEqual(self.api.confirmed,[1000,1001])
+        # The bot can be absent throughout the entire idle period.
+        b.close()
+        now+=8*24*60*60
+        b=self.bridge()
+        b.ledger._clock=lambda:now
+        self.api.updates=[update(1000,"new unrelated message",date=now)]
+        self.assertEqual(b.poll_updates(),1)
+        self.assertEqual([p["offset"] for m,p in self.api.calls if m=="getUpdates"],[0,1002,0])
+        self.assertEqual(self.api.confirmed,[1000,1001])
+        self.assertEqual(b.ledger.offset(),1001)
+        self.assertEqual({j.request_id for j in self.runtime.list_jobs(ACTOR).result(5)},
+                         {"tg:12345:1000","tg:12345:1001","tg:12345:1:1000"})
+        self.assertIn("第1代/1000",b._command(USER,"/status"))
+        self.assertEqual(b.poll_updates(),0)
+        self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),3)
+
+    def test_idle_reset_crash_after_enqueue_preserves_epoch_and_idempotency(self):
+        self.grant(); b=self.bridge()
+        now=1_800_000_000
+        b.ledger._clock=lambda:now
+        self.api.updates=[update(100,"previous",date=now)]
+        b.poll_updates()
+        now+=8*24*60*60
+        self.api.updates=[update(100,"new message",date=now)]
+        with patch.object(b.ledger,"advance",side_effect=OSError("synthetic interruption")):
+            with self.assertRaises(OSError):
+                b.poll_updates()
+        self.assertEqual(b.ledger._cursor(),(0,now,1))
+        b.close()
+        b=self.bridge()
+        b.ledger._clock=lambda:now
+        self.assertEqual(b.poll_updates(),1)
+        self.assertEqual(b.ledger.offset(),101)
+        self.assertEqual({j.request_id for j in self.runtime.list_jobs(ACTOR).result(5)},
+                         {"tg:12345:100","tg:12345:1:100"})
+
+    def test_read_retry_rechecks_cursor_after_machine_suspend(self):
+        self.grant(); b=self.bridge()
+        now=1_800_000_000
+        b.ledger._clock=lambda:now
+        self.api.updates=[update(1000,"previous",date=now)]
+        b.poll_updates()
+        offsets=[]
+        def get_updates(offset):
+            nonlocal now
+            offsets.append(offset)
+            if len(offsets)==1:
+                now+=8*24*60*60
+                raise TelegramError(503)
+            return [update(5,"new after suspend",date=now)]
+        with patch.object(b.bot,"get_updates",side_effect=get_updates),patch("telegram_bridge.time.sleep"):
+            self.assertEqual(b.poll_updates(),1)
+        self.assertEqual(offsets,[1001,0])
+        self.assertEqual(b.ledger._cursor(),(6,now,1))
+
+    def test_expired_cursor_empty_probe_rotates_only_once(self):
+        self.grant(); b=self.bridge()
+        now=1_800_000_000
+        b.ledger._clock=lambda:now
+        self.api.updates=[update(5000,date=now)]
+        b.poll_updates()
+        now+=TelegramLedger.CURSOR_TTL
+        self.api.updates=[]
+        self.assertEqual(b.poll_updates(),0)
+        self.assertEqual(b.ledger._cursor(),(0,None,1))
+        self.assertEqual(b.poll_updates(),0)
+        self.assertEqual(b.ledger._cursor(),(0,None,1))
+        self.api.updates=[update(1,"new",date=now)]
+        self.assertEqual(b.poll_updates(),1)
+        self.assertEqual(b.ledger._cursor(),(2,now,1))
+
+    def test_expired_cursor_old_batch_or_clock_jump_does_not_replay_control(self):
+        self.grant(); b=self.bridge()
+        now=1_800_000_000
+        b.ledger._clock=lambda:now
+        self.api.updates=[update(100,"/id",date=now)]
+        b.poll_updates()
+        original=b.ledger._cursor()
+        # Simulate a forward wall-clock jump, while the old update is still
+        # unconfirmed on Telegram. The zero-offset probe will not delete it.
+        now+=TelegramLedger.CURSOR_TTL
+        with self.assertRaises(TelegramCursorReview):
+            b.poll_updates()
+        self.assertEqual(b.ledger._cursor(),original)
+        self.assertEqual([p["offset"] for m,p in self.api.calls if m=="getUpdates"],[0,0])
+        self.assertEqual(len([m for m,p in self.api.calls if m=="sendMessage"]),1)
+        now=original[1]-1
+        calls=len(self.api.calls)
+        with self.assertRaises(TelegramCursorReview):
+            b.poll_updates()
+        self.assertEqual(len(self.api.calls),calls)
+        self.assertEqual(b.ledger._cursor(),original)
+
+    def test_future_server_message_date_pauses_before_enqueue_or_advance(self):
+        self.grant(); b=self.bridge()
+        now=1_800_000_000
+        b.ledger._clock=lambda:now
+        self.api.updates=[update(20,"not yet",date=now+3600)]
+        with self.assertRaises(TelegramCursorReview):
+            b.poll_updates()
+        self.assertEqual(b.ledger._cursor(),(0,None,0))
+        self.assertEqual(self.runtime.list_jobs(ACTOR).result(5),())
+
+    def test_new_epoch_stop_cancels_pending_messages_before_dispatch(self):
+        self.grant(); b=self.bridge(); self.online()
+        now=1_800_000_000
+        b.ledger._clock=lambda:now
+        self.api.updates=[update(1234,"pending TG",date=now)]
+        b.poll_updates()
+        # A fresh lower-ID revocation must be acted on before dispatch.
+        now+=8*24*60*60
+        self.emit("pending MSN")
+        self.api.updates=[update(1,"/stop",date=now)]
+        b.cycle()
+        self.assertFalse(self.runtime.actor_granted(ACTOR,*DEST).result(5))
+        self.assertEqual(b.ledger._cursor(),(2,now,1))
+        self.assertEqual(self.runtime.list_jobs(ACTOR).result(5)[0].status,"cancelled")
+        self.assertEqual(self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)[0].status,"cancelled")
+        self.assertFalse(any(c[0]=="send" for c in self.clients[-1].calls))
+        self.assertEqual(len([m for m,p in self.api.calls if m=="sendMessage"]),1)
+
+    def test_idle_after_enqueue_before_initial_advance_rotates_epoch(self):
+        self.grant(); b=self.bridge()
+        now=1_800_000_000
+        b.ledger._clock=lambda:now
+        self.api.updates=[update(100,"first",date=now)]
+        with patch.object(b.ledger,"advance",side_effect=OSError("fixture")):
+            with self.assertRaises(OSError):
+                b.poll_updates()
+        self.assertEqual(b.ledger._cursor(),(0,now,0))
+        now+=8*24*60*60
+        self.api.updates=[update(100,"different",date=now)]
+        self.assertEqual(b.poll_updates(),1)
+        self.assertEqual(b.ledger._cursor(),(101,now,1))
+        self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),2)
+
+    def test_legacy_probe_never_acknowledges_ambiguous_lower_id(self):
+        self.api=ConfirmingApi()
+        self.grant(); b=self.bridge()
+        # Reproduce a migrated v1 ledger with no age information.
+        with b.ledger.db:
+            b.ledger.db.execute("UPDATE bot_state SET offset=1000,observed_at=NULL")
+        self.api.updates=[update(5,"/stop")]
+        with self.assertRaises(TelegramCursorReview):
+            b.poll_updates()
+        self.assertEqual(b.ledger._cursor(),(1000,None,0))
+        self.assertEqual(self.api.confirmed,[])
+        self.assertTrue(self.runtime.actor_granted(ACTOR,*DEST).result(5))
+        self.assertFalse([m for m,p in self.api.calls if m=="sendMessage"])
+        # An empty zero-offset probe (e.g. after the queue expires) is safe.
+        self.api.updates=[]
+        self.assertEqual(b.poll_updates(),0)
+        self.assertEqual(b.ledger._cursor(),(0,None,1))
+
+    def test_v1_migration_preserves_idempotency_for_unadvanced_enqueue(self):
+        self.grant()
+        from outbox import _private_file
+        _private_file(self.path)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA application_id=1397575252")
+            db.execute("PRAGMA user_version=1")
+            db.execute("CREATE TABLE bot_state(bot INTEGER PRIMARY KEY, offset INTEGER NOT NULL)")
+            db.execute("INSERT INTO bot_state VALUES(?,100)",(BOT,))
+        # A crash in the older build happened after enqueue, before advance.
+        self.runtime.enqueue_job(ACTOR,*DEST,"tg:12345:100","already queued").result(5)
+        b=self.bridge()
+        self.api.updates=[update(100,"already queued")]
+        self.assertEqual(b.poll_updates(),1)
+        self.assertEqual(b.ledger.offset(),101)
+        self.assertEqual(b.ledger._cursor()[2],0)
+        self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),1)
 
     def test_no_ambiguous_bindings_and_exclusive_ledger(self):
         with self.assertRaises(ValueError):
