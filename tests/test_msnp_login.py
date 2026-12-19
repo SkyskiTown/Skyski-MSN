@@ -98,6 +98,24 @@ class LoginTests(unittest.TestCase):
             self.assertFalse(c.frames)
             self.assertFalse(c.decoder.buffer)
 
+    def test_expired_trailing_fragment_does_not_discard_decoded_prefix(self):
+        from unittest.mock import patch
+        s=FakeSocket([b"ACK 1\r\nACK 2\r\nACK 3\r\nACK ",b"4\r\n"])
+        with WireConnection(s,timeout=2) as c:
+            with patch("msnp_transport.time.monotonic",return_value=100):
+                self.assertEqual(c.receive_ready(),Frame("ACK",("1",)))
+            self.assertTrue(c.has_complete_frames)
+            self.assertEqual(c._partial_deadline,102)
+            with patch("msnp_transport.time.monotonic",return_value=103):
+                c.check_read_deadline(drain_buffered=True)
+                self.assertEqual(c.receive_ready(),Frame("ACK",("2",)))
+                self.assertEqual(c.receive_ready(),Frame("ACK",("3",)))
+                self.assertFalse(c.has_complete_frames)
+                with self.assertRaises(ProtocolError):
+                    c.receive_ready()
+            self.assertTrue(c.closed)
+            self.assertFalse(c.frames)
+
     def test_ready_mode_can_finish_fragment_left_by_blocking_login_read(self):
         # Here exact recv boundaries are injected; the preceding regression
         # and DirectTests use real socketpairs and network fragmentation.

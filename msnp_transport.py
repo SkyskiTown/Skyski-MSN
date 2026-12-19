@@ -62,9 +62,18 @@ class WireConnection:
     def has_buffered_input(self):
         return bool(self.frames) or self._partial_deadline is not None
 
-    def check_read_deadline(self,now=None):
+    @property
+    def has_complete_frames(self):
+        return bool(self.frames)
+
+    def check_read_deadline(self,now=None,*,drain_buffered=False):
         if self.closed:
             raise ProtocolError("Connection closed")
+        # During online polling, completed frames precede this fragment.
+        # Expose the bounded, already-decoded prefix before closing on the
+        # trailing timeout. Never read any further bytes during this grace.
+        if drain_buffered and self.has_complete_frames:
+            return
         if self._partial_deadline is not None:
             now=time.monotonic() if now is None else now
             if now>=self._partial_deadline:
@@ -79,7 +88,7 @@ class WireConnection:
         EOF, malformed data and expired fragments are distinct errors.
         """
         try:
-            self.check_read_deadline()
+            self.check_read_deadline(drain_buffered=True)
             if self.frames:
                 return self.frames.popleft()
             self.sock.settimeout(0)

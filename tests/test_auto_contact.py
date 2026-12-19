@@ -147,6 +147,49 @@ class AutoContactWire(unittest.TestCase):
         self.assertEqual(self.r.automatic_bindings().result(5),((ACTOR,*DEST),))
         return token
 
+    def test_complete_messages_and_ack_survive_stalled_tail_then_reopen(self):
+        self.sb_first=1865
+        self.sb_ports=iter((1868,1867))
+        self.activate()
+        self.chat(1868)
+        wait_for(lambda:self.events("ready"))
+        self.assertEqual(self.tg("first outbound"),1)
+        self.assertEqual(self.bridge.dispatch_pending(),1)
+        payload=text_payload("first outbound")
+        self.expect(1868,f"MSG 2 A {len(payload)}\r\n".encode()+payload)
+        job=self.r.list_jobs(ACTOR).result(5)[0]
+        self.assertEqual(job.status,"awaiting_ack")
+        def msg(body):
+            data=text_payload(body)
+            return f"MSG {PEER} Nick {len(data)}\r\n".encode()+data
+        # Coalesce valid incoming text, the durable outbound ACK, another
+        # message and a trailing partial command on the actual socket.
+        self.feed(1868,msg("before acknowledgement")+b"ACK 2\r\n"+
+                  msg("after acknowledgement")+b"MSG ")
+        wait_for(lambda:self.r.job_status(ACTOR,job.id).result(5).status=="sent")
+        wait_for(lambda:len(self.events("message"))==2)
+        wait_for(lambda:any(e.data==(PEER,) for e in self.events("closed")))
+        self.assertEqual(self.r.snapshot().connection,self.ref)
+        self.assertEqual(self.r.snapshot().state,"online")
+        self.assertEqual(self.bridge.forward_messages(),2)
+        self.assertEqual([p["text"] for method,p in self.api.calls
+                          if method=="sendMessage"][-2:],
+                         ["before acknowledgement","after acknowledgement"])
+        self.assertEqual(self.bridge.dispatch_pending(),0)
+        # Reuse the actual MSNP transaction number on a fresh socket.
+        self.chat(1867)
+        wait_for(lambda:len(self.events("ready"))==2)
+        self.assertEqual(self.tg("second outbound"),1)
+        self.assertEqual(self.bridge.dispatch_pending(),1)
+        payload=text_payload("second outbound")
+        self.expect(1867,f"MSG 2 A {len(payload)}\r\n".encode()+payload)
+        second=self.r.list_jobs(ACTOR).result(5)[0]
+        self.assertNotEqual(second.id,job.id)
+        self.feed(1867,b"ACK 2\r\n")
+        wait_for(lambda:self.r.job_status(ACTOR,second.id).result(5).status=="sent")
+        self.assertEqual(self.r.job_status(ACTOR,job.id).result(5).status,"sent")
+        self.assertEqual(self.bridge.forward_messages(),0)
+
     def test_proof_gate_dual_ack_chat_bridge_policy_and_revocation(self):
         token=self.prepare()
         self.rng(1867)

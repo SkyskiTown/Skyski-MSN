@@ -438,6 +438,13 @@ class MsnClient:
             chat.connection.send(chat.session.invite())
         return events
 
+    @property
+    def has_buffered_frames(self):
+        """Only completed frames, never a partially received TCP frame."""
+        return self.ns is not None and (
+            self.ns.has_complete_frames or
+            any(chat.connection.has_complete_frames for chat in self.sessions.values()))
+
     def poll(self, timeout=0.5):
         """Process readable sockets, enforce deadlines and return events."""
         if self.ns is None or not 0 <= timeout <= 1:
@@ -463,20 +470,30 @@ class MsnClient:
                     except (OSError, ProtocolError):
                         events.extend(self._drop(peer))
             now = time.monotonic()
-            self.ns.check_read_deadline(now)
-            for deadline in (self._sync_deadline, self._ping_deadline, self._request_deadline,self._mutation_deadline):
-                if deadline is not None and now >= deadline:
-                    raise ProtocolError("Notification operation timed out")
+            self.ns.check_read_deadline(now,drain_buffered=True)
+            # An already-decoded response can be behind another completed
+            # frame in the same recv. Drain that bounded prefix before
+            # declaring its operation failed; no further recv is performed
+            # while frames are buffered. Once empty, enforce all deadlines.
+            if not self.ns.has_complete_frames:
+                for deadline in (self._sync_deadline, self._ping_deadline, self._request_deadline,self._mutation_deadline):
+                    if deadline is not None and now >= deadline:
+                        raise ProtocolError("Notification operation timed out")
             for peer, chat in tuple(self.sessions.items()):
                 chat.session.expire_messages()
                 try:
-                    chat.connection.check_read_deadline(now)
+                    chat.connection.check_read_deadline(now,drain_buffered=True)
                 except ProtocolError:
                     events.extend(self._drop(peer))
                     continue
                 allowed=(self.dispatch.binding_offer(peer)==chat.binding_offer
                          if chat.binding_offer is not None else self.dispatch.eligible(peer))
-                if not allowed or (chat.deadline is not None and now >= chat.deadline):
+                expired=chat.deadline is not None and now>=chat.deadline
+                # Only ordinary chats may finish processing the bounded
+                # prefix before a handshake/ACK timeout. Binding proof
+                # expiry and revocation remain hard boundaries.
+                if not allowed or (expired and (chat.binding_offer is not None or
+                                               not chat.connection.has_complete_frames)):
                     events.extend(self._drop(peer))
             events.extend(self._reap_idle(now))
             events.extend(self._reap_idle(now,pressure=True))

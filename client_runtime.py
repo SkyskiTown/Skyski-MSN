@@ -828,7 +828,10 @@ class ClientRuntime:
             self._sync(manager)
             while not self._stop.is_set():
                 try:
-                    cmd = self._commands.get(timeout=0.05)
+                    # A TCP chunk can decode hundreds of complete frames.
+                    # Do not sleep 50 ms between them; still process at most
+                    # one queued command before each owner-thread poll.
+                    cmd = self._commands.get_nowait() if manager.has_buffered_frames() else self._commands.get(timeout=0.05)
                 except Empty:
                     cmd = None
                 if cmd is not None:

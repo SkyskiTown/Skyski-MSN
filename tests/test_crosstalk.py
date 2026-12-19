@@ -135,6 +135,54 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(self.client.poll(),[("sent",PEER,ident)])
         self.assertEqual(self.client.chat_state(PEER),"ready")
 
+    def test_buffered_ack_survives_expired_trailing_fragment_and_ack_deadline(self):
+        self.ready()
+        self.outgoing()
+        ident,_=self.client.send_text(PEER,"outbound")
+        payload=b"Content-Type: text/plain; charset=UTF-8\r\n\r\nfirst"
+        message=f"MSG {PEER} Nick {len(payload)}\r\n".encode()+payload
+        self.feed(1865,message+message+f"ACK {ident}\r\nACK ".encode())
+        self.assertEqual(self.client.poll(),[("message",PEER,"Nick","first")])
+        chat=self.client.sessions[PEER]
+        self.assertTrue(chat.connection.has_complete_frames)
+        self.assertIsNotNone(chat.connection._partial_deadline)
+        chat.connection._partial_deadline=0
+        chat.deadline=0
+        self.assertTrue(self.client.has_buffered_frames)
+        self.assertEqual(self.client.poll(),[("message",PEER,"Nick","first")])
+        self.assertEqual(self.client.poll(),[("sent",PEER,ident),("closed",PEER)])
+        self.assertTrue(self.client.online)
+        self.assertFalse(self.client.has_buffered_frames)
+        self.assertFalse(chat.session.pending)
+
+    def test_ack_timeout_still_closes_after_buffered_prefix_without_ack(self):
+        self.ready()
+        self.outgoing()
+        ident,_=self.client.send_text(PEER,"outbound")
+        payload=b"Content-Type: text/plain\r\n\r\nfirst"
+        message=f"MSG {PEER} Nick {len(payload)}\r\n".encode()+payload
+        self.feed(1865,message+message+message)
+        self.assertEqual(self.client.poll(),[("message",PEER,"Nick","first")])
+        self.client.sessions[PEER].deadline=0
+        self.assertEqual(self.client.poll(),[("message",PEER,"Nick","first")])
+        self.assertEqual(self.client.poll(),[("message",PEER,"Nick","first"),
+                                            ("unknown",PEER,ident),("closed",PEER)])
+        self.assertTrue(self.client.online)
+
+    def test_buffered_notification_response_resolves_deadline(self):
+        self.ready()
+        self.client.ns.send(self.client.roster.ping())
+        self.expect(1864,b"PNG\r\n")
+        self.client._ping_deadline=time.monotonic()+15
+        self.feed(1864,f"NLN AWY {PEER} Nick 0\r\nGTC A\r\nQNG 45\r\n".encode())
+        self.assertEqual(self.client.poll(),[("presence",PEER,"AWY")])
+        self.assertTrue(self.client.has_buffered_frames)
+        self.client._ping_deadline=0
+        self.assertEqual(self.client.poll(),[])
+        self.assertEqual(self.client.poll(),[])
+        self.assertIsNone(self.client._ping_deadline)
+        self.assertTrue(self.client.online)
+
     def test_stalled_switchboard_fragment_expires_without_disconnect_of_notification(self):
         self.ready()
         self.outgoing()

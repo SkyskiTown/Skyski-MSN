@@ -167,6 +167,10 @@ class ConnectionManager:
                 self._finish(ref, client.last_close_events)
             raise
 
+    def has_buffered_frames(self):
+        self._check_owner()
+        return self._client is not None and bool(getattr(self._client,"has_buffered_frames",False))
+
     def contacts(self, ref):
         return self._require(ref).contacts()
 

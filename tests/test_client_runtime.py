@@ -367,10 +367,17 @@ class RuntimeWireTest(unittest.TestCase):
         login = f"VER 1 MSNP9 CVR0\r\nCVR 2 0x0409 win 10.0 i386 SkyskiMSN 0.1.0 SkyskiMSN {ACCOUNT}\r\nUSR 3 TWN I {ACCOUNT}\r\n".encode()
         expect(1863, login)
         expect(1864, login+b"USR 4 TWN S fixture-token\r\nSYN 5 0\r\n")
-        feed(1864, f"SYN 5 1 1 1\r\nLSG 0 Friends 0\r\nLST {PEER} Nick 3 0\r\nCHG 6 NLN 0\r\nILN 6 NLN {PEER} Nick 0\r\n".encode())
+        # A realistic burst of contacts must not incur a 50 ms runtime
+        # queue wait per decoded frame (the old loop needed >15 seconds).
+        roster_size=301
+        roster=f"SYN 5 1 {roster_size} 1\r\nLSG 0 Friends 0\r\nLST {PEER} Nick 3 0\r\n"
+        roster+="".join(f"LST z{i:04d}@example.invalid Contact 3 0\r\n" for i in range(roster_size-1))
+        roster+=f"CHG 6 NLN 0\r\nILN 6 NLN {PEER} Nick 0\r\n"
+        feed(1864,roster.encode())
         wait_for(lambda: r.snapshot().state == "online")
         wait_for(lambda: any(e.kind == "presence" for e in r.events().records))
         contacts = r.contacts(ref).result(5)
+        self.assertEqual(len(contacts),roster_size)
         self.assertEqual(contacts[0].account, PEER)
         self.assertTrue(contacts[0].allowed)
         self.assertTrue(contacts[0].eligible)
