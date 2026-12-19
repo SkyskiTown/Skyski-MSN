@@ -35,6 +35,17 @@
 <label for="body">消息</label><p class="hint">请遵守 CrossTalk 使用规则；AI 生成内容须明确标注。</p><textarea id="body" required rows="3" maxlength="1200"></textarea><button id="send">发送</button></form>
 </section>
 </div>
+<section><div class="section-top"><h2>跨平台联系人身份</h2><button type="button" class="secondary" id="identities-refresh">刷新身份</button></div>
+<p class="hint">显示名称优先使用 MC、Telegram、MSN；Email 不用于显示名称。身份关联与聊天权限分别管理。</p>
+<div id="identities"></div><button type="button" class="secondary" id="identities-next" hidden>下一页</button>
+<form id="identity-form">
+<label for="identity-source">绑定对象</label><select id="identity-source"><option value="">新联系人</option></select>
+<label for="identity-platform">待验证平台</label><select id="identity-platform"><option value="telegram">Telegram</option><option value="msn">MSN（当前选择的服务）</option></select>
+<label for="identity-subject">目标 Telegram 数字用户 ID 或 MSN 地址</label><input id="identity-subject" maxlength="254" autocomplete="off" required>
+<button type="submit">签发绑定码</button>
+</form>
+<div id="identity-result" hidden><p id="identity-instructions" class="hint"></p><label for="identity-code">一次性绑定语句</label><input id="identity-code" readonly autocomplete="off"></div>
+<p class="hint">当前仅支持 Telegram 和已经获准聊天的 MSN 私聊验证。其他平台、自动好友添加及自动授权仍待接入。</p></section>
 <section><div class="section-top"><h2>Telegram 授权</h2><button type="button" class="secondary" id="bindings-refresh">刷新授权</button></div><div id="bindings"></div></section>
 <section><div class="section-top"><h2>运行事件与消息</h2><button id="resync" type="button" class="secondary" hidden>从保留事件重新同步</button></div><div id="events" role="log" aria-label="运行事件"></div></section>
 </div>

@@ -8,6 +8,7 @@ from client_runtime import EventGap, RuntimeOperationError
 from msnp_wire import text_payload, ProtocolError
 from outbox import _private_file, route
 from telegram_bot import positive_id, valid_message
+from identity_book import Identity, IdentityBook, BindingDenied, binding_token
 
 
 @dataclass(frozen=True)
@@ -103,7 +104,10 @@ class TelegramLedger:
 
 class TelegramBridge:
     """Trusted adapter, one owner thread. No webhooks, group chats, or bot-to-bot."""
-    def __init__(self, runtime, bot, ledger_path, bindings):
+    def __init__(self, runtime, bot, ledger_path, bindings, *, identity_book=None):
+        if identity_book is not None and not isinstance(identity_book, IdentityBook):
+            raise ValueError("Invalid identity book")
+        self.identity_book = identity_book
         self.runtime, self.bot = runtime, bot
         self.bot_id = bot.expected_bot_id
         bindings = tuple(bindings)
@@ -157,6 +161,27 @@ class TelegramBridge:
             return None
         return sender["id"], body
 
+    def _identity_message(self, update, msg):
+        # The validated private chat/from ID came from this bot's HTTPS
+        # getUpdates, never from a user-supplied address or display name.
+        reserved, token = binding_token(msg[1])
+        status = None
+        if self.identity_book is not None:
+            identity = Identity.telegram(self.bot_id, msg[0])
+            sender = update["message"]["from"]
+            first, last = sender.get("first_name"), sender.get("last_name", "")
+            name = (" ".join((first,last)).strip()
+                    if isinstance(first,str) and isinstance(last,str) else None)
+            if reserved:
+                if token is not None:
+                    try:
+                        status=self.identity_book.redeem(identity, token, name).status
+                    except BindingDenied:
+                        pass  # No contact/permission change, no token echo.
+            elif isinstance(first,str) and isinstance(last,str):
+                self.identity_book.update_name(identity,name)
+        return reserved,status
+
     def poll_updates(self,stop=None):
         self._require()
         offset = self.ledger.offset()
@@ -169,7 +194,10 @@ class TelegramBridge:
             if ident < offset:
                 continue
             msg = self._private_text(update)
-            binding = self.by_user.get(msg[0]) if msg else None
+            # Binding commands are private control data, never forwarded
+            # into MSN, even if a challenge is invalid or support disabled.
+            reserved,binding_status = (self._identity_message(update,msg) if msg and msg[0]!=self.bot_id else (False,None))
+            binding = self.by_user.get(msg[0]) if msg and not reserved else None
             if binding is not None and binding.user_id != self.bot_id:
                 try:
                     self.runtime.enqueue_job(binding.actor(self.bot_id), *binding.destination,
@@ -184,6 +212,13 @@ class TelegramBridge:
             # Only advance after durable enqueue (or intentional rejection).
             offset = ident+1
             self.ledger.advance(offset)
+            if binding_status is not None:
+                # Confirmation is not a bridge message. Commit/advance first,
+                # so a lost HTTP response never replays the proof or reply.
+                notice = ("源身份已确认，请使用目标账户发送原绑定语句。"
+                          if binding_status=="source_verified" else
+                          "身份已验证。身份关联不代表聊天权限已启用。")
+                self.bot.send_text(msg[0],notice)
         return accepted
 
     def dispatch_pending(self,stop=None):

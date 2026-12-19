@@ -21,6 +21,7 @@ from client_runtime import EventGap,RuntimeOperationError
 from email_adapter import _token,_fields,_integer,_unique,_reject_constant,_await,MAX_BODY
 from msnp_wire import ProtocolError
 from unified_host import UnifiedHost,load_telegram_config
+from identity_book import Identity, CHALLENGE_TTL, usable_name, UNNAMED
 
 STATIC = Path(__file__).resolve().parent/"web"
 ASSETS = {"/":("index.html","text/html; charset=utf-8"),
@@ -86,6 +87,22 @@ class ManagementAPI:
         except (CancelledError,TimeoutError):
             return 503,{"error":"operation_result_unknown"}
 
+    def _binding_target(self,platform,subject,provider=None):
+        # Only adapters with an implemented authenticated input path.
+        if platform == "telegram":
+            if provider is not None or self.host.telegram is None:
+                raise PermissionError()
+            return Identity("telegram",str(self.host.telegram.bot_id),subject)
+        if platform == "msn":
+            if not isinstance(provider,str) or provider not in self._configs:
+                raise PermissionError()
+            cfg = self._configs[provider]
+            target = Identity.msn(provider,cfg.account,subject)
+            if target.subject not in cfg.allowed_peers:
+                raise PermissionError()
+            return target
+        raise ValueError("Unsupported binding platform")
+
     def _call(self,path,b):
         r = self.runtime
         if path=="/api/status":
@@ -115,8 +132,42 @@ class ManagementAPI:
             return 200,{"status":"disconnected"}
         if path=="/api/contacts":
             _fields(b,("generation",))
-            contacts = _await(r.contacts(self._ref(b)))
-            return 200,{"contacts":[asdict(c) for c in contacts]}
+            ref = self._ref(b)
+            contacts = _await(r.contacts(ref))
+            names=(self.host.identities.msn_displays(ref.provider,ref.account,((c.account,c.nickname) for c in contacts))
+                   if self.host.identities is not None else tuple((usable_name(c.nickname) or UNNAMED,
+                     "msn" if usable_name(c.nickname) else None) for c in contacts))
+            return 200,{"contacts":[dict(asdict(c),display_name=name,display_source=source)
+                                    for c,(name,source) in zip(contacts,names)]}
+        if path=="/api/identities":
+            _fields(b,optional=("after",))
+            if self.host.identities is None:
+                raise RuntimeOperationError("identity_unavailable")
+            page = self.host.identities.contacts(after=b.get("after",""))
+            return 200,{"contacts":[asdict(c) for c in page],
+                        "next":page[-1].id if len(page)==100 else None}
+        if path=="/api/identity/challenge":
+            _fields(b,("platform","subject"),("provider","source"))
+            book=self.host.identities
+            if book is None:
+                raise RuntimeOperationError("identity_unavailable")
+            target=self._binding_target(b["platform"],b["subject"],b.get("provider"))
+            source=b.get("source")
+            args={}
+            if source is not None:
+                _fields(source,("contact_id","revision","platform"))
+                view=book.get(source["contact_id"])
+                if view is None or view.revision!=_integer(source["revision"],1,2**53-1):
+                    raise PermissionError()
+                key=next((x.identity for x in view.identities if x.identity.platform==source["platform"]),None)
+                if key is None:
+                    raise PermissionError()
+                provider=key.issuer.split(":",1)[0] if key.platform=="msn" else None
+                if self._binding_target(key.platform,key.subject,provider)!=key:
+                    raise PermissionError()
+                args=dict(contact_id=view.id,revision=view.revision,source_platform=key.platform)
+            token=book.prepare(target,**args)
+            return 201,{"command":"绑定 "+token,"expires_in":CHALLENGE_TTL,"source_first":source is not None}
         if path=="/api/contact/change":
             _fields(b,("generation","peer","action"))
             ident=_await(r.change_contact(self._ref(b),b["action"],b["peer"]))
@@ -134,7 +185,8 @@ class ManagementAPI:
             batch = r.events(_integer(b["after"],0,2**53-1),limit=100)
             return 200,{"cursor":batch.cursor,"latest":batch.latest,"records":[
                 {"sequence":e.sequence,"kind":e.kind,"connection":asdict(e.connection) if e.connection else None,
-                 "data":e.data,"delivery":e.delivery.generation if e.delivery else None,"error":e.error}
+                 "data":e.data,"delivery":e.delivery.generation if e.delivery else None,"error":e.error,
+                 "display_name":e.display_name,"display_source":e.display_source}
                 for e in batch.records]}
         if path=="/api/telegram":
             _fields(b)

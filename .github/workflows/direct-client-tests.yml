@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Compile client
-        run: python -m compileall -q crosstalk.py msn_client.py service_profile.py connection_manager.py client_runtime.py outbound_policy.py outbox.py telegram_bot.py telegram_bridge.py email_adapter.py unified_host.py management_web.py local_http.py client_config.py msn_console.py passport_twn.py msnp_connect.py msnp_dispatch.py msnp_login.py msnp_roster.py msnp_session.py msnp_transport.py msnp_wire.py tests
+        run: python -m compileall -q identity_book.py crosstalk.py msn_client.py service_profile.py connection_manager.py client_runtime.py outbound_policy.py outbox.py telegram_bot.py telegram_bridge.py email_adapter.py unified_host.py management_web.py local_http.py client_config.py msn_console.py passport_twn.py msnp_connect.py msnp_dispatch.py msnp_login.py msnp_roster.py msnp_session.py msnp_transport.py msnp_wire.py tests
       - name: Validate example configuration without connecting
         run: python msn_console.py --config config.example.json --check-config
       - name: Run offline tests (no real accounts)

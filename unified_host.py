@@ -14,6 +14,7 @@ from client_runtime import ClientRuntime, RuntimeOperationError
 from email_adapter import EmailAPI, EmailServer, EmailDispatcher
 from telegram_bot import TelegramBot, positive_id
 from telegram_bridge import Binding, TelegramBridge
+from identity_book import IdentityBook, BindingDenied
 import json
 
 
@@ -73,6 +74,7 @@ class UnifiedHost:
         self.config = config
         self.folder = private_directory(state_dir)
         self.runtime = _runtime_factory(config.primary,config.backup,outbox_path=self.folder/"outbox.sqlite",outbound_policy=config.outbound_policy)
+        self.identities = None
         self.telegram = telegram
         self.bot = None
         if telegram is not None:
@@ -137,7 +139,8 @@ class UnifiedHost:
 
     def _telegram_loop(self):
         self._state("telegram","starting")
-        with TelegramBridge(self.runtime,self.bot,self.folder/"telegram.sqlite",self.telegram.bindings) as bridge:
+        with TelegramBridge(self.runtime,self.bot,self.folder/"telegram.sqlite",self.telegram.bindings,
+                            identity_book=self.identities) as bridge:
             self._state("telegram","running")
             bridge.run(self._stop)
 
@@ -146,6 +149,11 @@ class UnifiedHost:
             raise RuntimeError("Host cannot be started twice")
         self._started = True
         try:
+            try:
+                self.identities = IdentityBook(self.folder/"identities.sqlite")
+            except BindingDenied:
+                raise RuntimeOperationError("identity_unavailable") from None
+            self.runtime.attach_identity_book(self.identities)
             if self._email_keys is not None:
                 api = EmailAPI(self.runtime,self.config,*self._email_keys,can_send=self._email_ok)
                 self._email_server = EmailServer(api,self._email_port)
@@ -186,7 +194,12 @@ class UnifiedHost:
         for worker in self._workers:
             if worker.ident is not None:
                 worker.join()
-        self.runtime.shutdown(timeout=None)
+        try:
+            self.runtime.shutdown(timeout=None)
+        finally:
+            if self.identities is not None:
+                self.identities.close()
+                self.identities = None
 
     def __enter__(self):
         return self.start()

@@ -15,6 +15,7 @@
 - `crosstalk.py`：首选公共服务的兼容入口；`service_profile.py` 固定 CrossTalk 候选端点、独立配置备用服务的地址及端口。
 - `connection_manager.py`：同一时刻只连接明确选择的一个服务，切换和重新登录使用全新连接标识及单独输入的凭据。旧连接指令无法路由至新连接；未知投递不自动发送第二次。
 - `client_runtime.py`：由单一后台线程管理协议连接，提供线程安全的命令、联系人视图、状态及事件接口；启动本身不会连接服务。
+- `identity_book.py`：独立持久身份库、MC > TG > MSN 显示名称选择、按认证来源分隔身份、定向一次性证明与双端确认；已接入本机 Web 签发、TG 与现有获准 MSN 私聊验证。身份关联不自动授予桥接权限；MC / Email 验证适配器和陌生 MSN 自动添加仍待开发。见 [身份与绑定](docs/IDENTITY-BINDING.md)。
 - `outbox.py`：可选 SQLite 持久化任务、Email/Telegram 用户独立 MSN 授权、幂等请求、一次性派发及 ACK 状态；不自动启用或重投未知任务。
 - `telegram_bot.py` 与 `telegram_bridge.py`：Telegram Bot API HTTPS 客户端、显式私聊绑定以及双向桥接适配器；仅离线回归通过，未进行真实 Bot 联调。
 - `email_adapter.py`：兼容现有 Suite Email 私有 IM 接口、双密钥与独立授权、版本冲突、整用户撤权、队列派发及出站状态。入站历史、旧 UI 请求去重及完整 Email/Console 联调仍待开发。

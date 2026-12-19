@@ -20,6 +20,7 @@ from msnp_wire import ProtocolError, text_payload
 from passport_twn import TicketError
 from outbox import DurableOutbox, RevisionConflict, actor_id, job_key, request_key, route
 from outbound_policy import DEFAULT_POLICY, OutboundPolicy, PolicyRejected, SendBudget
+from identity_book import Identity, IdentityBook, BindingDenied, binding_token, usable_name, UNNAMED
 
 
 class RuntimeOperationError(RuntimeError):
@@ -53,6 +54,8 @@ class RuntimeRecord:
     delivery: DeliveryRef | None = None
     error: str | None = None
     telegram_grants: tuple = field(default=(), repr=False)
+    display_name: str | None = field(default=None, repr=False)
+    display_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -115,6 +118,7 @@ class ClientRuntime:
         self._factory = _manager_factory
         self._outbox_path = outbox_path
         self._outbox = None
+        self._identity_book = None
         self._commands = Queue(command_capacity)
         self._records = deque(maxlen=event_capacity)
         self._sequence = 0
@@ -140,13 +144,53 @@ class ClientRuntime:
             records = tuple(islice((r for r in self._records if r.sequence > after), limit))
             return EventBatch(records, records[-1].sequence if records else after, self._sequence)
 
-    def _append(self, kind, connection=None, data=(), delivery=None, error=None, telegram_grants=()):
+    def _append(self, kind, connection=None, data=(), delivery=None, error=None, telegram_grants=(),
+                display_name=None, display_source=None):
         with self._lock:
             self._sequence += 1
-            self._records.append(RuntimeRecord(self._sequence, kind, connection, data, delivery, error, telegram_grants))
+            self._records.append(RuntimeRecord(self._sequence,kind,connection,data,delivery,error,telegram_grants,
+                                               display_name,display_source))
+
+    def attach_identity_book(self, book):
+        """Trusted host only, before the owner worker starts."""
+        if not isinstance(book, IdentityBook):
+            raise ValueError("Identity book required")
+        with self._lock:
+            if self._snapshot.state != "new" or self._identity_book is not None:
+                raise RuntimeOperationError("already_started")
+            self._identity_book = book
 
     def _publish(self, events):
         for event in events:
+            display_name=display_source=None
+            if event.kind == "message":
+                peer, nickname, body = event.data
+                reserved, token = binding_token(body)
+                if reserved:
+                    # Only a message already accepted by the authorized
+                    # MSNP switchboard reaches here. Never expose proof tokens
+                    # to ordinary event history or bridge forwarding.
+                    status = "rejected"
+                    if token is not None and self._identity_book is not None:
+                        ref = event.connection
+                        try:
+                            result = self._identity_book.redeem(
+                                Identity.msn(ref.provider,ref.account,peer),token,nickname)
+                            status = result.status
+                        except BindingDenied:
+                            pass
+                    self._append("binding_"+status,event.connection,(peer,))
+                    continue
+                # Snapshot the displayed name at reception so old events
+                # cannot be attributed to a later re-association of the peer.
+                nickname=usable_name(nickname)
+                display_name=nickname or UNNAMED
+                display_source="msn" if nickname else None
+                if self._identity_book is not None:
+                    ref=event.connection
+                    view=self._identity_book.find(Identity.msn(ref.provider,ref.account,peer))
+                    if view is not None and view.display_source in ("mc","telegram"):
+                        display_name,display_source=view.display_name,view.display_source
             grants = ()
             if self._outbox is not None:
                 # Durable outcomes must not depend on an in-memory event cursor.
@@ -157,7 +201,8 @@ class ClientRuntime:
                 if event.kind == "message":
                     ref = event.connection
                     grants = self._outbox.telegram_receive_grants(ref.provider,ref.account,event.data[0])
-            self._append(event.kind, event.connection, event.data, event.delivery,telegram_grants=grants)
+            self._append(event.kind,event.connection,event.data,event.delivery,telegram_grants=grants,
+                         display_name=display_name,display_source=display_source)
 
     def _state(self, state, connection=None, provider=None, error=None):
         with self._lock:

@@ -18,15 +18,20 @@ from unified_host import UnifiedHost,TelegramConfig
 from telegram_bridge import Binding
 from telegram_bot import TelegramBot
 from test_client_runtime import configs,PEER,wait_for
-from test_telegram_bridge import Api,BridgeClient,BOT,USER,DEST,TOKEN
+from test_telegram_bridge import Api,BridgeClient,BOT,USER,DEST,TOKEN,update
+from identity_book import Identity
 from test_unified_host import ManagementFixture,KEY
 
 
 def check(chromium,screenshot=None):
-    fake=Api()
+    fake=Api();clients=[]
     with tempfile.TemporaryDirectory() as tmp:
         def runtime(*a,**kw):
-            return ClientRuntime(*a,**kw,_manager_factory=lambda p,b:ConnectionManager(p,b,_client_factory=BridgeClient))
+            def client(*args,**kwargs):
+                result=BridgeClient(*args,**kwargs)
+                clients.append(result)
+                return result
+            return ClientRuntime(*a,**kw,_manager_factory=lambda p,b:ConnectionManager(p,b,_client_factory=client))
         with UnifiedHost(ClientConfig(*configs()),Path(tmp)/"state",
                          telegram=TelegramConfig(BOT,(Binding(USER,*DEST,receive=True),)),telegram_token=TOKEN,
                          _runtime_factory=runtime,_bot_factory=lambda token,bot:TelegramBot(token,bot,_request=fake)) as host:
@@ -44,6 +49,16 @@ def check(chromium,screenshot=None):
                         page.get_by_role("button",name="解锁").click()
                         expect(page.locator("#workspace")).to_be_visible(timeout=10000)
                         expect(page.locator("#state")).to_have_text("离线")
+                        page.locator("#identity-subject").fill(str(USER))
+                        page.get_by_role("button",name="签发绑定码").click()
+                        expect(page.locator("#identity-result")).to_be_visible()
+                        proof=page.locator("#identity-code").input_value()
+                        assert proof.startswith("绑定 "),proof
+                        fake.updates=[update(1,proof,**{"from":{"id":USER,"is_bot":False,"first_name":"<img id=identity-xss>"}})]
+                        wait_for(lambda:host.identities.find(Identity.telegram(BOT,USER)) is not None)
+                        page.get_by_role("button",name="刷新身份").click()
+                        expect(page.locator("#identities")).to_contain_text("<img id=identity-xss>")
+                        expect(page.locator("#identity-xss")).to_have_count(0)
                         page.get_by_role("button",name="刷新授权").click()
                         expect(page.get_by_role("button",name="授权",exact=True)).to_be_visible()
                         page.get_by_role("button",name="授权",exact=True).click()
@@ -53,6 +68,19 @@ def check(chromium,screenshot=None):
                         page.get_by_role("button",name="连接",exact=True).click()
                         expect(page.locator("#state")).to_have_text("在线",timeout=10000)
                         expect(page.locator("#contacts")).to_contain_text(PEER,timeout=10000)
+                        page.locator("#identity-source").select_option(index=1)
+                        page.locator("#identity-platform").select_option("msn")
+                        page.locator("#identity-subject").fill(PEER)
+                        page.get_by_role("button",name="签发绑定码").click()
+                        expect(page.locator("#identity-instructions")).to_contain_text("先使用")
+                        link=page.locator("#identity-code").input_value()
+                        assert link!=proof
+                        fake.updates=[update(2,link,**{"from":{"id":USER,"is_bot":False,"first_name":"TG Browser"}})]
+                        wait_for(lambda:any(method=="sendMessage" and "源身份" in params["text"] for method,params in fake.calls))
+                        clients[-1].events=[("message",PEER,"MSN Browser",link)]
+                        wait_for(lambda:host.identities.find(Identity.msn(*DEST)) is not None)
+                        expect(page.locator("#contacts")).to_contain_text("TG Browser",timeout=10000)
+                        expect(page.locator("#events")).not_to_contain_text(link)
                         page.get_by_role("button",name="选择",exact=True).click()
                         page.get_by_role("button",name="打开会话",exact=True).click()
                         expect(page.locator("#events")).to_contain_text("ready",timeout=10000)
@@ -100,12 +128,14 @@ def check(chromium,screenshot=None):
                         page.get_by_role("button",name="锁定界面").click()
                         expect(page.locator("#unlock")).to_be_visible()
                         expect(page.locator("#events")).to_be_empty()
+                        expect(page.locator("#identities")).to_be_empty()
+                        expect(page.locator("#identity-code")).to_have_value("")
                         assert not errors,errors
                     finally:
                         browser.close()
             finally:
                 web.close()
-    print("Management Chromium desktop/mobile, login, add/remove/block/unblock contact, chat, send/ACK, grant and lock checks passed.")
+    print("Management Chromium desktop/mobile, login, add/remove/block/unblock contact, chat, send/ACK, grant, identity enrollment/two-sided proof/rename and lock checks passed.")
 
 
 if __name__=="__main__":

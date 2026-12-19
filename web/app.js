@@ -1,7 +1,7 @@
 "use strict";
 const $=id=>document.getElementById(id);
-let key="", epoch=0, snapshot=null, cursor=0, gap=null, busy=false, refreshing=false, timer=null, pendingContact=null;
-const contactOutcomes=new Map();
+let key="", epoch=0, snapshot=null, cursor=0, gap=null, busy=false, refreshing=false, timer=null, pendingContact=null,identityNext=null;
+const contactOutcomes=new Map(),identitySources=new Map();
 function node(tag,text,cls){const e=document.createElement(tag);e.textContent=text;if(cls)e.className=cls;return e}
 function feedback(message){$("feedback").textContent=message}
 async function api(path,payload={},session=epoch){
@@ -58,7 +58,7 @@ function renderContacts(contacts,generation){
   const els=contacts.map(c=>{
     const row=node("div","","contact");
     const state=c.changing?"变更中":c.blocked?"已屏蔽":c.in_contacts?"联系人":"非好友 / 请求";
-    row.append(node("span",c.nickname+" · "+c.account+" · "+c.presence+" · "+state));
+    row.append(node("span",c.display_name+" · "+c.account+" · "+c.presence+" · "+state));
     const controls=node("div","","contact-actions");
     const select=node("button","选择","secondary");select.type="button";select.disabled=!c.eligible||pending;
     select.addEventListener("click",()=>{if(ref()===generation)$("peer").value=c.account});controls.append(select);
@@ -82,7 +82,8 @@ function renderContacts(contacts,generation){
 function renderEvents(records){
   for(const e of records){
     const row=node("div","","event");
-    row.append(node("time","#"+e.sequence),node("span",[e.connection?.provider,e.kind,...e.data,e.delivery?("投递 "+e.delivery):"",e.error].filter(x=>x!==undefined&&x!==null&&x!=="").join(" · ")));
+    const data=e.kind==="message"&&e.display_name?[e.data[0],e.display_name,e.data[2]]:e.data;
+    row.append(node("time","#"+e.sequence),node("span",[e.connection?.provider,e.kind,...data,e.delivery?("投递 "+e.delivery):"",e.error].filter(x=>x!==undefined&&x!==null&&x!=="").join(" · ")));
     $("events").append(row);
     if(["contact_changed","contact_rejected","contact_unknown"].includes(e.kind)){
       contactOutcomes.set(e.data[2],e);
@@ -108,7 +109,7 @@ async function refresh(){
   finally{refreshing=false}
 }
 async function action(fn){if(busy||!key)return;busy=true;const session=epoch;if(snapshot)renderStatus(snapshot);try{await fn(session)}catch(e){if(session===epoch){feedback(e.message==="policy_blocked"?"消息被本地内容规则阻止，未发送。":e.message==="rate_limited"?"消息超过防刷屏限制，未发送。":"操作未确认："+e.message+"。请先查看状态，不要直接重发。")}}finally{busy=false;if(session===epoch){if(snapshot)renderStatus(snapshot);await refresh()}}}
-function lock(){epoch++;key="";snapshot=null;pendingContact=null;contactOutcomes.clear();cursor=0;gap=null;$("key").value=$("password").value=$("body").value=$("peer").value=$("new-contact").value="";$("consent").checked=false;$("events").replaceChildren();$("contacts").replaceChildren();$("bindings").replaceChildren();$("adapters").replaceChildren();$("service").replaceChildren();$("endpoint").textContent="";$("resync").hidden=true;$("workspace").hidden=true;$("unlock").hidden=false;$("state").textContent="未解锁";feedback("");clearInterval(timer);timer=null}
+function lock(){epoch++;key="";snapshot=null;pendingContact=null;contactOutcomes.clear();identityNext=null;identitySources.clear();resetIdentitySource();$("identity-code").value=$("identity-subject").value="";$("identity-result").hidden=true;$("identities").replaceChildren();$("identities-next").hidden=true;cursor=0;gap=null;$("key").value=$("password").value=$("body").value=$("peer").value=$("new-contact").value="";$("consent").checked=false;$("events").replaceChildren();$("contacts").replaceChildren();$("bindings").replaceChildren();$("adapters").replaceChildren();$("service").replaceChildren();$("endpoint").textContent="";$("resync").hidden=true;$("workspace").hidden=true;$("unlock").hidden=false;$("state").textContent="未解锁";feedback("");clearInterval(timer);timer=null}
 $("unlock-form").addEventListener("submit",async event=>{
   event.preventDefault();if(key||busy)return;key=$("key").value;$("key").value="";epoch++;const session=epoch;
   try{const data=await api("/api/status",{},session);$("unlock").hidden=true;$("workspace").hidden=false;renderStatus(data);await refresh();if(session===epoch)timer=setInterval(refresh,2000)}
@@ -142,3 +143,45 @@ async function renderBindings(session){
   $("bindings").replaceChildren(...(rows.length?rows:[node("p","没有配置 Telegram 绑定","hint")]));
 }
 $("bindings-refresh").addEventListener("click",()=>action(renderBindings));
+
+const platformLabels={mc:"Minecraft",telegram:"Telegram",msn:"MSN",email:"Email"};
+function resetIdentitySource(){
+  const o=node("option","新联系人");o.value="";$("identity-source").replaceChildren(o);
+}
+async function renderIdentities(session,after=""){
+  const data=await api("/api/identities",{after},session);
+  identitySources.clear();resetIdentitySource();
+  const rows=data.contacts.map(c=>{
+    for(const x of c.identities){
+      if(!["telegram","msn"].includes(x.identity.platform))continue;
+      const k=c.id+":"+x.identity.platform;
+      identitySources.set(k,{contact_id:c.id,revision:c.revision,platform:x.identity.platform});
+      const o=node("option",c.display_name+" · "+platformLabels[x.identity.platform]+" · "+x.identity.subject);
+      o.value=k;$("identity-source").append(o);
+    }
+    const row=node("div","","binding");
+    row.append(node("span",c.display_name+" · "+(c.display_source?platformLabels[c.display_source]:"未设置名称")));
+    row.append(node("span",c.identities.map(x=>platformLabels[x.identity.platform]).join(" / "),"hint"));
+    return row
+  });
+  $("identities").replaceChildren(...(rows.length?rows:[node("p","暂无已验证的跨平台身份","hint")]));
+  identityNext=data.next;$("identities-next").hidden=!identityNext;
+}
+$("identities-refresh").addEventListener("click",()=>action(s=>renderIdentities(s)));
+$("identities-next").addEventListener("click",()=>{if(identityNext)action(s=>renderIdentities(s,identityNext))});
+
+$("identity-form").addEventListener("submit",event=>{
+  event.preventDefault();if(busy||!key)return;
+  const platform=$("identity-platform").value,source=identitySources.get($("identity-source").value);
+  const body={platform,subject:$("identity-subject").value.trim()};
+  if(platform==="msn")body.provider=$("service").value;
+  if(source)body.source=source;
+  $("identity-result").hidden=true;$("identity-code").value="";
+  action(async session=>{
+    const data=await api("/api/identity/challenge",body,session);
+    $("identity-subject").value="";
+    $("identity-code").value=data.command;
+    $("identity-instructions").textContent=(data.source_first?"先使用所选已验证身份发送该语句，再使用目标身份发送。":"使用目标身份向桥接账户私聊发送该语句。")+" 10 分钟内有效；切勿公开或转发给其他联系人。关联不代表聊天已获授权。";
+    $("identity-result").hidden=false;feedback("已签发一次性绑定码");
+  });
+});

@@ -17,6 +17,7 @@ from management_web import ManagementAPI,ManagementServer
 from telegram_bot import TelegramBot
 from telegram_bridge import Binding
 from unified_host import UnifiedHost,TelegramConfig,load_telegram_config
+from identity_book import Identity
 from test_client_runtime import ACCOUNT,PEER,configs,wait_for
 from test_email_adapter import ACTOR as EMAIL_ACTOR,ADMIN,GATEWAY,CONTACT
 from test_telegram_bridge import Api,BridgeClient,BOT,USER,TOKEN,ACTOR as TG_ACTOR,DEST,update
@@ -322,6 +323,87 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(h2.runtime.job_status(TG_ACTOR,job.id).result(3).status,"cancelled")
         self.assertFalse(h2.runtime.actor_granted(TG_ACTOR,*DEST).result(3))
         self.assertEqual(w2.post("/api/telegram")[1]["bindings"],[])
+
+    def test_identity_http_targeted_two_sided_binding_and_names(self):
+        h,w=self.host(False,True)
+        tg=Identity.telegram(BOT,USER)
+        msn=Identity.msn(*DEST)
+        self.assertEqual(w.post("/api/identities",headers={"Authorization":"Bearer invalid"})[0],401)
+        self.assertEqual(w.post("/api/identity/challenge",{"platform":"mc","subject":"fixture"})[0],400)
+        self.assertEqual(w.post("/api/identity/challenge",{"platform":"msn","subject":"unknown@example.invalid","provider":"crosstalk"})[0],403)
+        status,result=w.post("/api/identity/challenge",{"platform":"telegram","subject":str(USER)})
+        self.assertEqual(status,201)
+        code=result["command"]
+        self.assertEqual(w.post("/api/identities")[1]["contacts"],[])
+        self.api.updates=[update(1,code,user=USER+1),update(2,code,chat_type="group"),
+                          update(3,code,**{"from":{"id":USER,"is_bot":False,"first_name":"TG Name"}})]
+        wait_for(lambda:h.identities.find(tg) is not None)
+        view=h.identities.find(tg)
+        self.assertEqual(view.display_name,"TG Name")
+        self.assertFalse(h.runtime.actor_granted(TG_ACTOR,*DEST).result(3))
+        self.assertEqual(h.runtime.list_jobs(TG_ACTOR).result(3),())
+        gen=self.connect(h,w)
+        source={"contact_id":view.id,"revision":view.revision,"platform":"telegram"}
+        status,result=w.post("/api/identity/challenge",{"platform":"msn","provider":"crosstalk","subject":PEER,"source":source})
+        self.assertEqual(status,201)
+        self.assertTrue(result["source_first"])
+        code2=result["command"]
+        self.clients[-1].events=[("message",PEER,"MSN Name",code2)]
+        wait_for(lambda:any(x.kind=="binding_rejected" for x in h.runtime.events().records))
+        self.assertIsNone(h.identities.find(msn))
+        self.api.updates=[update(4,code2,**{"from":{"id":USER,"is_bot":False,"first_name":"TG Updated"}})]
+        wait_for(lambda:any(m=="sendMessage" and "源身份" in p["text"] for m,p in self.api.calls))
+        self.clients[-1].events=[("message",PEER,"MSN Name",code2)]
+        wait_for(lambda:h.identities.find(msn) is not None)
+        wait_for(lambda:any(x.kind=="binding_linked" for x in h.runtime.events().records))
+        self.assertEqual(h.identities.find(msn).id,view.id)
+        result=w.post("/api/contacts",{"generation":gen})[1]["contacts"][0]
+        self.assertEqual((result["display_name"],result["display_source"]),("TG Updated","telegram"))
+        # Binding proof is not an MSN message or a grant; it cannot be replayed,
+        # leaked to adapter queues or sent to the remote MSN contact.
+        self.assertFalse(h.runtime.actor_granted(TG_ACTOR,*DEST).result(3))
+        self.assertEqual(h.runtime.list_jobs(TG_ACTOR).result(3),())
+        self.assertNotIn(code2,str(w.post("/api/events",{"after":0})[1]))
+        self.assertNotIn(code,str(w.post("/api/identities")[1]))
+        self.assertFalse(any(c[0]=="send" for c in self.clients[-1].calls))
+        self.api.updates=[update(5,"normal text",**{"from":{"id":USER,"is_bot":False,"first_name":"Renamed"}})]
+        wait_for(lambda:h.identities.find(tg).display_name=="Renamed")
+        self.assertEqual(w.post("/api/contacts",{"generation":gen})[1]["contacts"][0]["display_name"],"Renamed")
+        # Future authenticated MC/Email adapters use the trusted identity API;
+        # this test supplies synthetic verified profiles, not actual MC login.
+        mc=Identity("mc","java","912aeefb-f408-4eb0-a6a1-c10af0189e97")
+        mail=Identity("email","suite","mail@example.invalid")
+        h.identities.redeem(mail,h.identities.issue(tg,mail),"Never display email")
+        v=h.identities.redeem(mc,h.identities.issue(tg,mc),"MC_Name").contact
+        self.assertEqual(w.post("/api/contacts",{"generation":gen})[1]["contacts"][0]["display_name"],"MC_Name")
+        self.assertEqual(w.post("/api/identities")[1]["contacts"][0]["display_name"],"MC_Name")
+        self.clients[-1].events=[("message",PEER,"Original MSN Nick","Fixture ordinary message")]
+        wait_for(lambda:any(x.kind=="message" for x in h.runtime.events().records))
+        h.identities.unlink(mc,expected_revision=v.revision)
+        self.assertEqual(w.post("/api/contacts",{"generation":gen})[1]["contacts"][0]["display_name"],"Renamed")
+        event=next(x for x in w.post("/api/events",{"after":0})[1]["records"] if x["kind"]=="message")
+        self.assertEqual(event["display_name"],"MC_Name")
+        self.assertEqual(event["data"][-1],"Fixture ordinary message")
+        # Existing owner grant/revocation logic remains independent.
+        self.grant_telegram(w)
+        self.assertTrue(h.runtime.actor_granted(TG_ACTOR,*DEST).result(3))
+        w.post("/api/contact/change",{"generation":gen,"peer":PEER,"action":"block"})
+        wait_for(lambda:not h.runtime.actor_granted(TG_ACTOR,*DEST).result(3))
+        self.assertEqual(h.identities.find(msn).id,view.id)
+
+    def test_identity_challenge_never_authorizes_or_logs_secret_without_bridge(self):
+        h,w=self.host(False,False)
+        self.assertEqual(w.post("/api/identity/challenge",{"platform":"telegram","subject":str(USER)})[0],403)
+        status,result=w.post("/api/identity/challenge",{"platform":"msn","provider":"crosstalk","subject":PEER})
+        self.assertEqual(status,201)
+        self.assertEqual(h.identities.contacts(),())
+        gen=self.connect(h,w)
+        code=result["command"]
+        self.clients[-1].events=[("message",PEER,"MSN Test",code)]
+        wait_for(lambda:h.identities.find(Identity.msn(*DEST)) is not None)
+        self.assertNotIn(code,str(w.post("/api/events",{"after":0})[1]))
+        self.assertFalse(h.runtime.actor_granted(EMAIL_ACTOR,*DEST).result(3))
+        self.assertEqual(w.post("/api/contacts",{"generation":gen})[1]["contacts"][0]["display_source"],"msn")
 
     def test_bad_config_never_contacts_bot(self):
         self.telegram=TelegramConfig(BOT,(Binding(USER,"crosstalk",ACCOUNT,"unlisted@example.invalid"),))
