@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -329,6 +330,98 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(b.ledger.offset(),0)
         b.poll_updates()
         self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),1)
+
+    def test_private_commands_status_and_stop_no_cross_user_disclosure(self):
+        self.grant()
+        b=self.bridge()
+        self.api.updates=[update(1,"/id",user=USER+1),update(2,"queued")]
+        self.assertEqual(b.poll_updates(),1)
+        self.assertIn(str(USER+1),self.api.calls[-1][1]["text"])
+        self.api.updates=[update(3,"/status")]
+        self.assertEqual(b.poll_updates(),0)
+        response=self.api.calls[-1][1]["text"]
+        self.assertIn("待发送",response)
+        self.assertNotIn("queued",response)
+        self.assertNotIn(PEER,response)
+        self.api.updates=[update(4,"/stop",user=USER+1),update(5,"/stop")]
+        self.assertEqual(b.poll_updates(),0)
+        self.assertFalse(self.runtime.actor_granted(ACTOR,*DEST).result(5))
+        self.assertEqual(self.runtime.list_jobs(ACTOR).result(5)[0].status,"cancelled")
+        self.assertEqual(b.ledger.offset(),6)
+
+    def test_policy_feedback_only_for_bound_private_sender(self):
+        self.grant(); b=self.bridge()
+        self.api.updates=[update(1,"I will kill you",user=USER+1),update(2,"I will kill you")]
+        self.assertEqual(b.poll_updates(),0)
+        self.assertEqual(self.runtime.list_jobs(ACTOR).result(5),())
+        notices=[p for m,p in self.api.calls if m=="sendMessage"]
+        self.assertEqual(len(notices),1)
+        self.assertEqual(notices[0]["chat_id"],USER)
+        self.assertIn("未发送",notices[0]["text"])
+        self.assertNotIn("kill",notices[0]["text"])
+
+    def test_blocked_telegram_recipient_does_not_kill_bridge(self):
+        self.grant(); b=self.bridge(); self.online()
+        self.emit("rejected delivery")
+        with patch.object(b.bot,"send_text",side_effect=TelegramError(403)):
+            self.assertEqual(b.forward_messages(),0)
+        self.assertEqual(b.ledger.db.execute("SELECT status FROM forwards").fetchone()[0],"rejected")
+        self.emit("next message")
+        self.assertEqual(b.forward_messages(),1)
+        self.assertEqual(b.forward_messages(),0)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],["next message"])
+
+    def test_poll_retry_read_only_and_stop(self):
+        self.grant(); b=self.bridge()
+        with patch.object(b.bot,"get_updates",side_effect=[TelegramError(429,2),TelegramError(503),[update(1)]]),             patch("telegram_bridge.time.sleep") as sleep:
+            self.assertEqual(b.poll_updates(),1)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list],[2,2])
+        self.assertEqual(b.ledger.offset(),2)
+        with patch.object(b.bot,"get_updates",side_effect=TelegramError(409)) as call:
+            with self.assertRaises(TelegramError):
+                b.poll_updates()
+            self.assertEqual(call.call_count,1)
+        stop=threading.Event(); stop.set()
+        with patch.object(b.bot,"get_updates",side_effect=TelegramError(503)) as call:
+            self.assertEqual(b.poll_updates(stop),0)
+            self.assertEqual(call.call_count,0)
+        self.assertEqual(b.ledger.offset(),2)
+
+    def test_full_queue_and_oversized_message_are_nonfatal(self):
+        self.grant(); b=self.bridge()
+        self.api.updates=[update(1,"queued"),update(2,"queue full")]
+        with patch("outbox.MAX_PENDING_PER_ACTOR",1):
+            self.assertEqual(b.poll_updates(),1)
+        self.assertEqual(b.ledger.offset(),3)
+        self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),1)
+        self.assertIn("队列已满",self.api.calls[-1][1]["text"])
+        # Advance the control-reply limiter, not the protocol clock.
+        b._control_users.clear()
+        self.api.updates=[update(3,"你"*500)]
+        self.assertEqual(b.poll_updates(),0)
+        self.assertEqual(b.ledger.offset(),4)
+        self.assertIn("长度限制",self.api.calls[-1][1]["text"])
+        self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),1)
+
+    def test_legacy_ledger_migration_and_crash_recovery(self):
+        from outbox import _private_file
+        _private_file(self.path)
+        with sqlite3.connect(self.path) as db:
+            db.execute("PRAGMA application_id=1397575252")
+            db.execute("CREATE TABLE bot_state(bot INTEGER PRIMARY KEY, offset INTEGER NOT NULL)")
+            db.execute("INSERT INTO bot_state VALUES(?,17)",(BOT,))
+            db.execute("""CREATE TABLE forwards(generation TEXT NOT NULL,sequence INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,status TEXT NOT NULL CHECK(status IN ('dispatching','sent','unknown')),
+                PRIMARY KEY(generation,sequence))""")
+            db.execute("INSERT INTO forwards VALUES('previous',1,?,'dispatching')",(USER,))
+        ledger=TelegramLedger(self.path,BOT)
+        try:
+            self.assertEqual(ledger.offset(),17)
+            self.assertEqual(ledger.db.execute("SELECT status FROM forwards").fetchone()[0],"unknown")
+            self.assertTrue(ledger.reserve("new",2,USER))
+            ledger.finish("new",2,"rejected")
+            self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0],1)
+        finally:ledger.close()
 
     def test_no_ambiguous_bindings_and_exclusive_ledger(self):
         with self.assertRaises(ValueError):

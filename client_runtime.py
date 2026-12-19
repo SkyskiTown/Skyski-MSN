@@ -19,7 +19,7 @@ from connection_manager import AccountConfig, ConnectionManager, ConnectionRef, 
 from msnp_roster import address, CONTACT_ACTIONS
 from msnp_wire import ProtocolError, text_payload
 from passport_twn import TicketError
-from outbox import DurableOutbox, RevisionConflict, actor_id, job_key, request_key, route
+from outbox import DurableOutbox, RevisionConflict, OutboxCapacity, actor_id, job_key, request_key, route
 from outbound_policy import DEFAULT_POLICY, OutboundPolicy, PolicyRejected, SendBudget
 from identity_book import Identity, IdentityBook, BindingDenied, binding_token, usable_name, UNNAMED
 
@@ -80,6 +80,8 @@ def _error_code(exc):
         return "authentication_failed"
     if isinstance(exc, PermissionError):
         return "not_allowed"
+    if isinstance(exc, OutboxCapacity):
+        return "queue_full"
     if isinstance(exc, RevisionConflict):
         return "conflict"
     if isinstance(exc, ProtocolError):
@@ -125,6 +127,7 @@ class ClientRuntime:
         self._static_telegram = ()
         self._auto_known = False
         self._active_auto = ()
+        self._verified_auto = ()
         self._auto_queue = deque()
         self._auto_pending = None
         self._commands = Queue(command_capacity)
@@ -198,6 +201,7 @@ class ClientRuntime:
         online=ref is not None and manager.online
         roster={c.account:c for c in manager.contacts(ref)} if online and rows else {}
         active=[]
+        verified=[]
         for provider,account,peer,contact,revision,actor in rows:
             cfg=self._primary if provider=="crosstalk" else self._backup
             scope=ConnectionRef(provider,account,"")
@@ -211,6 +215,10 @@ class ClientRuntime:
             if online and (provider,account)==(ref.provider,ref.account):
                 c=roster.get(peer)
                 if c is not None and c.changing:
+                    # Keep the existing binding visible/revocable, but do not
+                    # let it dispatch during an in-progress contact mutation.
+                    if actor is not None and self._telegram_bot_id is not None:
+                        verified.append((actor,provider,account,peer))
                     continue
                 if c is None or not c.in_contacts or not c.in_allow_list or c.blocked:
                     # A missing/blocked contact after reconnect is revocation,
@@ -218,7 +226,10 @@ class ClientRuntime:
                     self._outbox.revoke_destination(provider,account,peer)
                     continue
                 active.append((provider,account,peer,contact,revision,actor))
+            if actor is not None and self._telegram_bot_id is not None:
+                verified.append((actor,provider,account,peer))
         self._active_auto=tuple(active)
+        self._verified_auto=tuple(verified)
         if online:
             self._publish(manager.set_automatic_peers(ref,(row[2] for row in active)))
 
@@ -491,6 +502,10 @@ class ClientRuntime:
     def automatic_bindings(self):
         return self._outbox_submit("automatic_bindings")
 
+    def verified_telegram_bindings(self):
+        """Verified persisted routes, including offline; not a send permit."""
+        return self._outbox_submit("verified_telegram_bindings")
+
     def email_snapshot(self):
         return self._outbox_submit("email_snapshot")
 
@@ -601,8 +616,7 @@ class ClientRuntime:
         if name == "connect" and previous is None:
             self._state("connecting", provider=args[0])
         try:
-            if manager.active is not None:
-                self._reconcile_auto(manager)
+            self._reconcile_auto(manager)
             if name == "connect":
                 result = manager.connect(args[0], password=args[1], allow_legacy_tcp=True)
                 if self._identity_book is not None:
@@ -634,6 +648,8 @@ class ClientRuntime:
                 result = None
             elif name=="automatic_bindings":
                 result=tuple((row[5],*row[:3]) for row in self._active_auto if row[5] is not None)
+            elif name=="verified_telegram_bindings":
+                result=self._verified_auto
             elif name in ("contacts", "open_chat", "chat_state"):
                 result = getattr(manager, name)(*args)
             elif name in ("grant", "granted", "revoke", "enqueue", "status", "list_jobs", "pending_jobs", "cancel",

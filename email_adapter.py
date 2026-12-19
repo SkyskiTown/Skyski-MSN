@@ -130,7 +130,7 @@ class EmailAPI:
         except RuntimeOperationError as exc:
             if exc.code in ("policy_blocked","rate_limited"):
                 return 403,{"error":exc.code}
-            status = {"not_allowed":403,"invalid_input":400,"protocol_error":400,"conflict":409}.get(exc.code,503)
+            status = {"not_allowed":403,"invalid_input":400,"protocol_error":400,"conflict":409,"queue_full":429}.get(exc.code,503)
             return status,{"error":"request rejected" if status!=503 else "service unavailable"}
         except (TimeoutError,CancelledError):
             return 503,{"error":"operation result unavailable; do not retry a send"}

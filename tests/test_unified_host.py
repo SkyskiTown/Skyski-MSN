@@ -422,8 +422,17 @@ class UnifiedTests(unittest.TestCase):
         self.persisted_roster={peer:self.clients[-1].roster_fixture[peer]}
         h.close()
         h2,w2=self.host(False,True)
-        self.assertEqual(w2.post("/api/telegram")[1]["bindings"],[])
+        offline=w2.post("/api/telegram")[1]["bindings"]
+        self.assertEqual(len(offline),1)
+        self.assertFalse(offline[0]["online"])
+        self.assertTrue(offline[0]["granted"])
+        self.api.updates=[update(2,"queued while CrossTalk is offline")]
+        wait_for(lambda:len(h2.runtime.list_jobs(TG_ACTOR).result(3))==1)
+        job=h2.runtime.list_jobs(TG_ACTOR).result(3)[0]
+        self.assertEqual(job.status,"pending")
+        self.assertFalse(h2.runtime.automatic_bindings().result(3))
         self.connect(h2,w2)
+        wait_for(lambda:h2.runtime.job_status(TG_ACTOR,job.id).result(3).status=="sent")
         wait_for(lambda:h2.runtime.automatic_bindings().result(3)==((TG_ACTOR,*dest),))
         binding=w2.post("/api/telegram")[1]["bindings"][0]
         self.assertEqual(w2.post("/api/telegram/grant",{"user_id":USER,"allowed":False,"version":binding["version"]})[0],200)
@@ -437,6 +446,50 @@ class UnifiedTests(unittest.TestCase):
         self.connect(h3,w3)
         self.assertEqual(h3.runtime.automatic_bindings().result(3),())
         self.assertFalse(h3.runtime.actor_granted(TG_ACTOR,*dest).result(3))
+
+    def test_offline_dynamic_revoke_and_missing_roster_never_send(self):
+        self.telegram=TelegramConfig(BOT,())
+        h,w=self.host(False,True)
+        gen=self.connect(h,w)
+        peer="offline-dynamic@example.invalid"
+        dest=("crosstalk",ACCOUNT,peer)
+        source=h.identities.register(Identity.telegram(BOT,USER),"TG")
+        token=h.identities.prepare(Identity.msn(*dest),contact_id=source.id,
+                                   revision=source.revision,source_platform="telegram",auto_add=True)
+        h.identities.redeem(Identity.telegram(BOT,USER),token)
+        self.clients[-1].events=[("binding_message",peer,"Nick","绑定 "+token,
+                                  h.identities.pending_msn_offer(*dest))]
+        wait_for(lambda:h.runtime.automatic_bindings().result(3)==((TG_ACTOR,*dest),))
+        w.post("/api/disconnect",{"generation":gen})
+        self.api.updates=[update(1,"pending while disconnected")]
+        wait_for(lambda:len(h.runtime.list_jobs(TG_ACTOR).result(3))==1)
+        job=h.runtime.list_jobs(TG_ACTOR).result(3)[0]
+        self.assertEqual(job.status,"pending")
+        self.connect(h,w)  # new server roster deliberately omits the peer
+        wait_for(lambda:h.runtime.job_status(TG_ACTOR,job.id).result(3).status=="cancelled")
+        self.assertEqual(h.runtime.verified_telegram_bindings().result(3),())
+        self.assertFalse(any(x[0]=="send" for c in self.clients for x in c.calls))
+        # Re-verification creates a new epoch. Revoking offline must be
+        # possible through the same management HTTP endpoint.
+        view=h.identities.find(Identity.telegram(BOT,USER))
+        token=h.identities.prepare(Identity.msn(*dest),contact_id=view.id,
+                                   revision=view.revision,source_platform="telegram",auto_add=True)
+        h.identities.redeem(Identity.telegram(BOT,USER),token)
+        self.clients[-1].events=[("binding_message",peer,"Nick","绑定 "+token,
+                                 h.identities.pending_msn_offer(*dest))]
+        wait_for(lambda:h.runtime.automatic_bindings().result(3)==((TG_ACTOR,*dest),))
+        gen=h.runtime.snapshot().connection.generation
+        w.post("/api/disconnect",{"generation":gen})
+        self.api.updates=[update(2,"pending before offline revoke")]
+        wait_for(lambda:len(h.runtime.list_jobs(TG_ACTOR).result(3))==2)
+        job2=h.runtime.list_jobs(TG_ACTOR).result(3)[0]
+        self.assertEqual(job2.status,"pending")
+        binding=w.post("/api/telegram")[1]["bindings"][0]
+        self.assertFalse(binding["online"])
+        self.assertEqual(w.post("/api/telegram/grant",{"user_id":USER,"allowed":False,
+                                                      "version":binding["version"]})[0],200)
+        self.assertEqual(h.runtime.job_status(TG_ACTOR,job2.id).result(3).status,"cancelled")
+        self.assertEqual(w.post("/api/telegram")[1]["bindings"],[])
 
     def test_identity_challenge_never_authorizes_or_logs_secret_without_bridge(self):
         h,w=self.host(False,False)

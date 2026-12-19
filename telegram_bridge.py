@@ -3,11 +3,12 @@ from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
 import time
+from collections import OrderedDict, deque
 
 from client_runtime import EventGap, RuntimeOperationError
 from msnp_wire import text_payload, ProtocolError
 from outbox import _private_file, route
-from telegram_bot import positive_id, valid_message
+from telegram_bot import TelegramError, positive_id, valid_message
 from identity_book import Identity, IdentityBook, BindingDenied, binding_token
 
 
@@ -49,6 +50,7 @@ class TelegramLedger:
             _private_file(path)
             self.db = sqlite3.connect(path, timeout=3)
             self.db.execute("PRAGMA synchronous=FULL")
+            self.db.execute("BEGIN IMMEDIATE")
             with self.db:
                 version = self.db.execute("PRAGMA application_id").fetchone()[0]
                 if version == 0:
@@ -62,10 +64,20 @@ class TelegramLedger:
                 if row is not None and row[0] != bot_id:
                     raise ValueError("Telegram ledger belongs to a different bot")
                 self.db.execute("INSERT OR IGNORE INTO bot_state VALUES(?,0)", (bot_id,))
+                schema=self.db.execute("PRAGMA user_version").fetchone()[0]
+                if schema not in (0,1):
+                    raise ValueError("Unsupported Telegram ledger schema")
+                migrate=schema==0 and self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='forwards'").fetchone()
+                if migrate:
+                    self.db.execute("ALTER TABLE forwards RENAME TO forwards_v0")
                 self.db.execute("""CREATE TABLE IF NOT EXISTS forwards (
                     generation TEXT NOT NULL, sequence INTEGER NOT NULL, user_id INTEGER NOT NULL,
-                    status TEXT NOT NULL CHECK(status IN ('dispatching','sent','unknown')),
+                    status TEXT NOT NULL CHECK(status IN ('dispatching','sent','unknown','rejected')),
                     PRIMARY KEY(generation,sequence))""")
+                if migrate:
+                    self.db.execute("INSERT INTO forwards SELECT * FROM forwards_v0")
+                    self.db.execute("DROP TABLE forwards_v0")
+                self.db.execute("PRAGMA user_version=1")
                 self.db.execute("UPDATE forwards SET status='unknown' WHERE status='dispatching'")
             self.bot_id = bot_id
         except BaseException:
@@ -85,7 +97,7 @@ class TelegramLedger:
                                    (generation,sequence,user_id)).rowcount == 1
 
     def finish(self, generation, sequence, status):
-        if status not in ("sent","unknown"):
+        if status not in ("sent","unknown","rejected"):
             raise ValueError("Invalid forwarding result")
         with self.db:
             self.db.execute("UPDATE forwards SET status=? WHERE generation=? AND sequence=? AND status='dispatching'",
@@ -122,6 +134,8 @@ class TelegramBridge:
         self.started = False
         self.cursor = 0
         self._open_at = {}
+        self._control_users = OrderedDict()
+        self._control_times = deque()
 
     def _refresh_dynamic(self):
         if self.identity_book is None:
@@ -129,7 +143,7 @@ class TelegramBridge:
         bindings=list(self._static_bindings)
         users={b.user_id for b in bindings}
         routes={b.destination for b in bindings}
-        for actor,provider,account,peer in self.runtime.automatic_bindings().result():
+        for actor,provider,account,peer in self.runtime.verified_telegram_bindings().result():
             prefix=f"telegram:{self.bot_id}."
             if not actor.startswith(prefix):
                 continue
@@ -175,11 +189,7 @@ class TelegramBridge:
             sender.get("is_bot") is not False or not positive_id(sender.get("id")) or
             chat.get("type") != "private" or type(chat.get("id")) is not int or
             chat["id"] != sender["id"] or not isinstance(body, str) or
-            not body.strip() or body.lstrip().startswith("/") or len(body)>1200):
-            return None
-        try:
-            text_payload(body)
-        except (ValueError, UnicodeError):
+            not body.strip() or not valid_message(body)):
             return None
         return sender["id"], body
 
@@ -204,10 +214,92 @@ class TelegramBridge:
                 self.identity_book.update_name(identity,name)
         return reserved,status
 
+    def _control_reply(self,user,text):
+        # A blocked/deactivated private chat must not stop delivery for
+        # everyone. Never retry a send with an ambiguous response.
+        now=time.monotonic()
+        while self._control_times and now-self._control_times[0]>=60:
+            self._control_times.popleft()
+        last=self._control_users.get(user)
+        if len(self._control_times)>=20 or (last is not None and now-last<2):
+            return
+        self._control_times.append(now)
+        self._control_users[user]=now
+        self._control_users.move_to_end(user)
+        while len(self._control_users)>256:
+            self._control_users.popitem(last=False)
+        try:
+            self.bot.send_text(user,text)
+        except TelegramError as exc:
+            if exc.code!=403:
+                raise
+
+    def _command(self,user,body):
+        # Exact private slash commands only; never route slash commands
+        # into MSN, including unsupported commands with parameters.
+        command=body.strip().lower()
+        if command in ("/start","/help","/id"):
+            return ("你的 Telegram 用户 ID：" + str(user) +
+                    "\n请将该 ID 私下提供给管理员以签发定向绑定码。"
+                    "\n/status 查看绑定及最近投递状态；/stop 撤销自己的聊天授权。")
+        binding=self.by_user.get(user)
+        if command not in ("/status","/stop"):
+            return None
+        if binding is None:
+            return "未启用聊天绑定。请联系管理员。"
+        actor=binding.actor(self.bot_id)
+        version,granted=self.runtime.telegram_grant_view(actor,*binding.destination).result()
+        if command=="/stop":
+            if granted:
+                try:
+                    self.runtime.telegram_grant(actor,*binding.destination,False,version).result()
+                except RuntimeOperationError as exc:
+                    if exc.code!="conflict":
+                        raise
+                    return "授权状态刚刚发生变化，请重新发送 /stop 确认撤权。"
+            return "聊天授权已撤销，未派发的消息已取消。已开始的发送无法撤回。重新启用需管理员确认。"
+        snap=self.runtime.snapshot()
+        connected=(snap.state=="online" and snap.connection is not None and
+                   (snap.connection.provider,snap.connection.account)==binding.destination[:2])
+        if not granted:
+            return "聊天授权未启用。请联系管理员。"
+        names={"pending":"待发送","dispatching":"发送中","awaiting_ack":"待服务器确认",
+               "sent":"服务器已确认（非已读）","unknown":"结果未知，请勿盲目重发",
+               "cancelled":"已取消/拒绝"}
+        rows=[j for j in self.runtime.list_jobs(actor,limit=50).result()
+              if (j.provider,j.account,j.peer)==binding.destination][:5]
+        # Avoid exposing addresses, message contents, other users or routes.
+        lines=["聊天授权已启用；"+("MSN 已连接" if connected else "MSN 未连接，等待同步"),
+               "最近投递："]
+        lines.extend(f"{j.request_id.rsplit(':',1)[-1]}：{names[j.status]}" for j in rows)
+        if not rows:
+            lines.append("暂无消息")
+        return "\n".join(lines)
+
+    def _get_updates(self,offset,stop):
+        # Only retry a read/long-poll; the committed offset is unchanged.
+        # A conflict (other poller/webhook), bad token or long rate limit
+        # needs operator intervention rather than an unbounded loop.
+        for attempt in range(3):
+            try:
+                return self.bot.get_updates(offset)
+            except TelegramError as exc:
+                if (attempt==2 or exc.code not in (0,429,500,502,503,504)
+                        or exc.retry_after>60):
+                    raise
+                delay=max(2**attempt,exc.retry_after)
+                if stop is not None:
+                    if stop.wait(delay):
+                        return []
+                else:
+                    time.sleep(delay)
+
     def poll_updates(self,stop=None):
         self._require()
+        if stop is not None and stop.is_set():
+            return 0
         offset = self.ledger.offset()
-        updates = self.bot.get_updates(offset)
+        updates = self._get_updates(offset,stop)
         self._refresh_dynamic()
         accepted = 0
         for update in updates:
@@ -217,12 +309,33 @@ class TelegramBridge:
             if ident < offset:
                 continue
             msg = self._private_text(update)
+            if msg and msg[0]!=self.bot_id:
+                try:
+                    text_payload(msg[1])
+                except (ValueError, UnicodeError):
+                    # A private, authenticated sender with a configured
+                    # route gets a bounded local rejection, not a silent drop.
+                    offset=ident+1
+                    self.ledger.advance(offset)
+                    if msg[0] in self.by_user:
+                        self._control_reply(msg[0],"文字超出旧版 MSN 长度限制或包含不支持的字符，消息未发送。")
+                    continue
+            if msg and msg[0]!=self.bot_id and msg[1].lstrip().startswith("/"):
+                # Perform revocation before acknowledging the update. A
+                # duplicate revoke is fail-closed; the reply is one-shot.
+                notice=self._command(*msg)
+                offset=ident+1
+                self.ledger.advance(offset)
+                if notice is not None:
+                    self._control_reply(msg[0],notice)
+                continue
             # Binding commands are private control data, never forwarded
             # into MSN, even if a challenge is invalid or support disabled.
             reserved,binding_status = (self._identity_message(update,msg) if msg and msg[0]!=self.bot_id else (False,None))
             if msg and not reserved and msg[0] not in self.by_user:
                 self._refresh_dynamic()
             binding = self.by_user.get(msg[0]) if msg and not reserved else None
+            rejection=None
             if binding is not None and binding.user_id != self.bot_id:
                 try:
                     self.runtime.enqueue_job(binding.actor(self.bot_id), *binding.destination,
@@ -230,20 +343,30 @@ class TelegramBridge:
                 except RuntimeOperationError as exc:
                     # Denied actor messages are intentionally rejected, not
                     # retried later after a grant is created.
-                    if exc.code not in ("not_allowed","policy_blocked","rate_limited"):
+                    if exc.code not in ("not_allowed","policy_blocked","rate_limited","queue_full"):
                         raise
+                    rejection={"not_allowed":"聊天授权未启用，消息未发送。",
+                               "policy_blocked":"消息被本地内容规则阻止，未发送。",
+                               "rate_limited":"触发发送限额，消息未发送。",
+                               "queue_full":"待发送队列已满，本条消息未入队。"}[exc.code]
                 else:
                     accepted += 1
             # Only advance after durable enqueue (or intentional rejection).
             offset = ident+1
             self.ledger.advance(offset)
+            if rejection is not None:
+                self._control_reply(msg[0],rejection)
             if binding_status is not None:
                 # Confirmation is not a bridge message. Commit/advance first,
                 # so a lost HTTP response never replays the proof or reply.
                 notice = ("源身份已确认，请使用目标账户发送原绑定语句。"
                           if binding_status=="source_verified" else
                           "身份已验证。身份关联不代表聊天权限已启用。")
-                self.bot.send_text(msg[0],notice)
+                try:
+                    self.bot.send_text(msg[0],notice)
+                except TelegramError as exc:
+                    if exc.code!=403:
+                        raise
         return accepted
 
     def dispatch_pending(self,stop=None):
@@ -331,6 +454,14 @@ class TelegramBridge:
                                 # HTTP; an ambiguous response is never retried.
                                 try:
                                     self.bot.send_text(b.user_id,body)
+                                except TelegramError as exc:
+                                    if exc.code==403:
+                                        self.ledger.finish(ref.generation,record.sequence,"rejected")
+                                        self.cursor=record.sequence
+                                        continue
+                                    self.ledger.finish(ref.generation,record.sequence,"unknown")
+                                    self.cursor=record.sequence
+                                    raise
                                 except BaseException:
                                     self.ledger.finish(ref.generation,record.sequence,"unknown")
                                     self.cursor = record.sequence

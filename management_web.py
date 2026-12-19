@@ -200,12 +200,14 @@ class ManagementAPI:
                 for binding in cfg.bindings:
                     version,granted = _await(r.telegram_grant_view(binding.actor(cfg.bot_id),*binding.destination))
                     bindings.append(dict(asdict(binding),version=version,granted=granted))
-                for actor,provider,account,peer in _await(r.automatic_bindings()):
+                active=set(_await(r.automatic_bindings()))
+                for actor,provider,account,peer in _await(r.verified_telegram_bindings()):
                     prefix=f"telegram:{cfg.bot_id}."
                     if actor.startswith(prefix):
                         version,granted=_await(r.telegram_grant_view(actor,provider,account,peer))
                         bindings.append(dict(user_id=int(actor[len(prefix):]),provider=provider,account=account,peer=peer,
-                                             receive=True,version=version,granted=granted,dynamic=True))
+                                             receive=True,version=version,granted=granted,dynamic=True,
+                                             online=(actor,provider,account,peer) in active))
             return 200,{"bindings":bindings}
         if path=="/api/telegram/grant":
             _fields(b,("user_id","allowed","version"))
@@ -218,7 +220,7 @@ class ManagementAPI:
                 raise ValueError()
             if binding is None:
                 actor=f"telegram:{cfg.bot_id}.{user}"
-                row=next((row for row in _await(r.automatic_bindings()) if row[0]==actor),None)
+                row=next((row for row in _await(r.verified_telegram_bindings()) if row[0]==actor),None)
                 if row is None or b["allowed"]:
                     raise PermissionError()
                 _await(r.telegram_grant(*row,False,_integer(b["version"],0,2**53-1)))

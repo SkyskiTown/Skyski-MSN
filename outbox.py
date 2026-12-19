@@ -95,6 +95,14 @@ _SCHEMA = (
 )
 
 
+MAX_PENDING_JOBS = 10000
+MAX_PENDING_PER_ACTOR = 1000
+
+
+class OutboxCapacity(ProtocolError):
+    """Known rejection before a job was created; never a fatal adapter error."""
+
+
 class RevisionConflict(ProtocolError):
     """A stale grant or conflicting idempotency key; never retry blindly."""
 
@@ -511,10 +519,10 @@ class DurableOutbox:
             if grant is None or not grant["enabled"]:
                 raise PermissionError("No independent MSN send grant")
             self._policy.check(text)
-            if db.execute("SELECT count(*) FROM jobs WHERE status='pending'").fetchone()[0] >= 10000:
-                raise ProtocolError("Outbox pending capacity reached")
-            if db.execute("SELECT count(*) FROM jobs WHERE actor=? AND status='pending'", (actor,)).fetchone()[0] >= 1000:
-                raise ProtocolError("Actor pending capacity reached")
+            if db.execute("SELECT count(*) FROM jobs WHERE status='pending'").fetchone()[0] >= MAX_PENDING_JOBS:
+                raise OutboxCapacity("Outbox pending capacity reached")
+            if db.execute("SELECT count(*) FROM jobs WHERE actor=? AND status='pending'", (actor,)).fetchone()[0] >= MAX_PENDING_PER_ACTOR:
+                raise OutboxCapacity("Actor pending capacity reached")
             ident, now = uuid4().hex, int(time.time())
             db.execute("""INSERT INTO jobs(id,actor,provider,account,peer,request_id,grant_epoch,body,
                          body_digest,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?)""",

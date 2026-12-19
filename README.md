@@ -4,6 +4,8 @@
 
 ## 下一步计划
 
+当前优先完成 **Telegram ↔ CrossTalk**，暂缓 Minecraft、Email 与自建备用服务。实际账号验收步骤与安全前置条件见 [Telegram/CrossTalk 验收](docs/TG-CROSSTALK-ACCEPTANCE.md)。
+
 1. 完善共用客户端并确认 CrossTalk 官方现行认证端点与第三方客户端使用规则。使用经许可的测试账户正常联调登录、联系人、双向消息、退出与单次重新登录（不做公共服务压力测试）。
 2. 完善独立的自建备用服务，验证其兼容共用客户端。备用服务独立部署、默认不启用，不自动转移公共服务的账号、密码、联系人或未确认消息。
 3. 接入 Telegram 双向桥接、Skyski Suite 的 Email / Console 及 Spigot 26.3 Minecraft 身份；完善独立跨平台绑定、自动添加联系人及聊天授权。统一名称按 MC > TG > MSN，Email 不参与显示名。MSN 授权独立于邮箱权限；验证投递、去重、权限撤销和断线恢复。见 [跨平台身份与绑定设计](docs/IDENTITY-BINDING.md)。

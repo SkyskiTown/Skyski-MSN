@@ -138,7 +138,7 @@ $("message").addEventListener("submit",event=>{
 $("resync").addEventListener("click",()=>{if(gap){cursor=gap.oldest-1;gap=null;pendingContact=null;$("resync").hidden=true;$("events").replaceChildren();refresh()}});
 async function renderBindings(session){
   const data=await api("/api/telegram",{},session);
-  const rows=data.bindings.map(b=>{const row=node("div","","binding");row.append(node("span",b.user_id+" · "+b.provider+" · "+b.peer+" · "+(b.receive?"双向":"仅发送")+(b.dynamic?" · 自动绑定":"")));
+  const rows=data.bindings.map(b=>{const row=node("div","","binding");row.append(node("span",b.user_id+" · "+b.provider+" · "+b.peer+" · "+(b.receive?"双向":"仅发送")+(b.dynamic?" · 自动绑定 · "+(b.online?"已同步":"待服务端同步"):"")));
     const control=node("button",b.granted?"撤权":"授权","secondary");control.type="button";control.disabled=!!b.dynamic&&!b.granted;control.addEventListener("click",()=>action(async s=>{await api("/api/telegram/grant",{user_id:b.user_id,allowed:!b.granted,version:b.version},s);await renderBindings(s);feedback("授权已更新")}));row.append(control);return row});
   $("bindings").replaceChildren(...(rows.length?rows:[node("p","没有配置 Telegram 绑定","hint")]));
 }

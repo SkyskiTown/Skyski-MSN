@@ -1,0 +1,43 @@
+# Telegram ↔ CrossTalk 首阶段验收与本地操作
+
+范围仅为独立 CrossTalk 客户端与 Telegram Bot 私聊文字消息。无须运行自建 MSN 服务、Email、Minecraft 或另一套 MSN 客户端。真实服务验收须由管理员主动完成，CI 不连接真实服务。
+
+## 真实服务前置条件（2026-12-19 核对）
+
+- [CrossTalk 官方补丁指南](https://www.crosstalk.im/guides/patching) 的 MSN 派发地址与现有配置一致；该指南没有证明本项目的候选 HTTPS TWN 登录地址可用。现有候选来源仍为固定源码镜像；不自动更换认证地址，不跳过 TLS 证书检查。
+- [CrossTalk 0.6 公告](https://crosstalk.im/blog/post/5) 说明新账户需要验证邮箱，并更新了 MSNP challenge 和反垃圾策略。客户端声明自身标识，不模拟官方客户端规避限制。
+- [2026-11-13 安全公告](https://crosstalk.im/blog/post/6) 说明 CrossTalk 用户数据库曾泄露。必须先在官方站点修改旧账户密码；其他站点复用该密码的也应修改。使用独立的低权限测试账号，避免任何私人数据。
+- [服务条款](https://crosstalk.im/tos) 要求合规内容、尊重隐私、防垃圾消息并标识 AI 生成内容。自动桥接只接受已授权一对一私聊，不能假定条款允许所有第三方接入；请在实网测试前确认该使用场景和具体 TWN HTTPS 端点得到官方许可。
+- Telegram Bot 从官方 @BotFather 创建。Bot Token、CrossTalk 密码与本机管理密钥必须保持独立，绝不放入 GitHub、公开日志、聊天记录或测试用例。Telegram 用户自己先向 Bot 发起私聊。不要把 Bot 加入群聊获取信息。
+
+## 本机准备（仅在确认上项后进行）
+
+1. 按 [统一宿主](UNIFIED-HOST.md) 建立私人目录与管理密钥。复制 `config.example.json` 为本地 `config.json`，仅保留 CrossTalk 配置，填测试账户；自动绑定目标可不预填 allowed_peers。
+2. 复制 `telegram.dynamic.example.json` 为本地 `telegram.json`，把示例 Bot ID 换成真实 Bot ID（Token 冒号之前的数字）；初始 bindings 为空，不预设静态授权。
+3. 在本机私密进程环境配置 `TELEGRAM_BOT_TOKEN`、`SKYSKI_MSN_ADMIN_KEY`。不要将 Token 写入 JSON 或命令历史。运行：
+
+   ```sh
+   python management_web.py --config config.json --state-dir private-data --telegram-config telegram.json
+   ```
+
+4. 用浏览器打开 http://127.0.0.1:8776/，使用本机管理密钥解锁。确认 Telegram 处于运行中；核对 CrossTalk 的官方认证端点与账号许可，再明确接受旧 MSNP TCP 未加密的风险，输入密码连接。初始好友同步成功后才进入下一步。
+
+## 正常功能验收（仅两个经双方同意的测试账户）
+
+| 步骤 | 预期结果 |
+|---|---|
+| TG 用户私聊发送 /start 或 /id | 只回复自己的数字 ID 和帮助，不向 MSN 转发。 |
+| 管理员签发 TG 身份绑定码，TG 用户发送 | 身份列表出现可信 TG 显示名，无聊天授权。 |
+| 管理员选择该 TG 来源，目标为陌生 MSN 地址，勾选自动添加 | TG 先发新绑定语句，再由目标 MSN 发同一语句；等待服务端好友 FL/AL 完整确认。 |
+| 验证完成后 TG 发送 /status | 显示授权启用；Web 好友列表可选择该联系人，动态授权可查阅。 |
+| 双向各发一条普通测试文字 | TG → MSN 确认 ACK；MSN → TG 由真实 Bot 收到，均不得串入其他私聊。/status 的“服务器已确认”并非已读。 |
+| 临时断开 CrossTalk 后 TG 发送一条普通测试文字 | 显示待发送；仅在相同账号重新同步该好友后派发一次，不自动切换备用。 |
+| Web 屏蔽/删除、撤权，或 TG 执行 /stop | 后续消息不得发送，未派发任务取消；已开始的发送不能撤回；重新添加/解除屏蔽不能复活授权。 |
+| 安全内容规则验证 | CI 使用合成拒绝用例；真实服务不要发送违规内容来测试过滤，离线测试也覆盖超长文字、队列满、Telegram 403 和受限长轮询重试。本地拒绝要明确提示未发送。 |
+| 正常关闭后重新启动 | 数据保留；登录仍须明确操作。不得自动重投结果未知的消息。 |
+
+若官方服务不向未经添加的好友交付 RNG 私聊邀请，先使用该服务正规好友请求机制，不能绕过服务隐私设置。记录测试日期、匿名化状态、客户端/服务版本和现象，而不是保存真实消息、账号、验证码、票据、Token 或密码。
+
+## 验收状态
+
+以上实际公开服务步骤尚未执行。当前完成离线 TCP socket 协议、实际回环 HTTP、Telegram 模拟 API、SQLite 持久化、双方身份验证、Windows/Linux CI 和本机 Web 的相应回归。MSN 入站正文目前仍是内存事件，不保证跨进程重启恢复；仅普通私聊文字支持，附件/语音/图片、历史补发等不在本阶段功能验收范围。Telegram 当天的可用性、CrossTalk 0.6 生产兼容性及真实收发须按上述步骤验证。

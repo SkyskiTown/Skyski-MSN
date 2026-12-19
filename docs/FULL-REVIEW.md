@@ -50,3 +50,9 @@ Linux Python 3.12 全量 209 项测试通过，编译、示例配置离线验证
 实现受限陌生 MSN 验证会话、定向且已批准的证明、好友 ADD FL/AL 完整确认后才持久化授权、动态 TG 双向映射及独立撤权。新增离线真实套接字、SQLite 和实际回环 HTTP 回归，覆盖错误来源及目标、普通陌生消息、部分 ACK、重放/过期、双向文字、出站过滤、屏蔽、重启与撤权。历史阶段描述见上，本轮仅能验证离线实现，未登录 CrossTalk 或真实 Telegram。
 
 本轮本地 Python 3.12 与 3.13 各通过 214 项测试，编译、示例配置、JS 及 Git whitespace 校验通过。GitHub Actions 的 Windows/Linux、Chromium 与 Docker 结果以本次提交对应运行记录为准。
+
+## Telegram 优先阶段
+
+修复动态 TG 用户离线期间被静默丢弃及离线不可撤权；持久待发仅能在同一服务/账户且远端好友资格有效时派发。增加私聊 /id、/status、/stop、内容拒绝反馈、403 私聊结果隔离、Telegram ledger 旧库事务迁移以及有界长轮询重试。官方 0.6 与 2026-11-13 安全公告核查、正式端点未证实与实网验收边界见 [首阶段验收](TG-CROSSTALK-ACCEPTANCE.md)。
+
+本轮本地 Python 3.12 与 3.13 各通过 221 项全量测试；配置、编译、JS 语法及 Git whitespace 检查通过。GitHub Actions 对应提交为最终 Windows/Linux、Docker、Chromium 验证依据。
