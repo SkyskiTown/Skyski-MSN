@@ -26,7 +26,7 @@
 - `tests/`：独立协议帧、局部套接字、故障注入、权限及服务切换回归，无需容器、数据库、真实账户或公共服务。
 - `upstream.json` 与 `tools/audit_candidate.py`：保留 AZUL 候选镜像的可追溯源码核验，不安装、不执行、不部署 AZUL；旧自建实验留在 Git 历史中。
 
-**当前仅完成离线协议和管理核心验证。** MSN 联系人添加、删除、屏蔽、绑定语句自动添加尚未实现，Web 现阶段只显示已同步联系人和管理 Telegram 独立授权。 自建备用服务端本身、真实 CrossTalk 账户联调、Telegram 真实服务、真实 Email/Console 组合联调、独立 Windows 桌面 GUI 及真实 Linux Docker/Web 部署尚未完成验收；不能作为生产版使用。
+**当前仅完成离线协议和管理核心验证。** MSN 联系人添加、删除、屏蔽和解除屏蔽已实现离线协议及 Web 管理，尚待真实服务验收；绑定语句自动添加尚未实现。见 [联系人管理](docs/CONTACTS.md)。 自建备用服务端本身、真实 CrossTalk 账户联调、Telegram 真实服务、真实 Email/Console 组合联调、独立 Windows 桌面 GUI 及真实 Linux Docker/Web 部署尚未完成验收；不能作为生产版使用。
 
 调用示例及边界见 [共用客户端架构](docs/CLIENT-ARCHITECTURE.md)、[后台运行及本地联调](docs/RUNTIME.md)、[持久化投递与独立授权](docs/OUTBOX.md)、[Telegram 桥接](docs/TELEGRAM.md)、[Email 接入](docs/EMAIL.md)、[统一宿主及本机管理](docs/UNIFIED-HOST.md)，历史协议审查见 [直接客户端审查](docs/DIRECT-CLIENT-AUDIT.md)。
 

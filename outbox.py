@@ -350,6 +350,19 @@ class DurableOutbox:
                 self._revoke_write(db, actor, destination)
             self._bump(db, actor)
 
+    def revoke_destination(self,provider,account,peer):
+        """Revoke all independent grants for a deleted/blocked MSN contact."""
+        destination=route(provider,account,peer)
+        with self._tx() as db:
+            actors=[row[0] for row in db.execute(
+                "SELECT actor FROM grants WHERE provider=? AND account=? AND peer=? AND enabled=1",destination)]
+            for actor in actors:
+                self._revoke_write(db,actor,destination)
+                self._bump(db,actor)
+            db.execute("""UPDATE jobs SET status='cancelled',body=NULL,updated_at=?
+                          WHERE provider=? AND account=? AND peer=? AND status='pending'""",
+                       (int(time.time()),*destination))
+
     def revoke_all(self, actor):
         actor = actor_id(actor)
         with self._tx() as db:

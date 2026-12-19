@@ -193,6 +193,44 @@ class UnifiedTests(unittest.TestCase):
             self.assertEqual(w.request("/healthz")[0],200)
             self.assertEqual(self.email(h,"/v1/im/contacts",{"actor":EMAIL_ACTOR})[0],200)
 
+    def test_contact_web_changes_and_independent_grant_revocation(self):
+        h,w=self.host(False,False)
+        provider,account,peer=DEST
+        # Seed independent grants directly through the trusted runtime before
+        # connecting, without starting either real bridge.
+        for actor in (EMAIL_ACTOR,TG_ACTOR):
+            h.runtime.grant_actor(actor,*DEST).result(5)
+        jobs=[h.runtime.enqueue_job(actor,*DEST,"fixture-"+str(i),"pending").result(5)
+              for i,actor in enumerate((EMAIL_ACTOR,TG_ACTOR))]
+        gen=self.connect(h,w)
+        payload={"generation":gen,"peer":peer,"action":"block"}
+        self.assertEqual(w.post("/api/contact/change",payload,headers={"Authorization":"Bearer "+ADMIN})[0],401)
+        self.assertEqual(w.post("/api/contact/change",dict(payload,generation="stale"))[0],403)
+        self.assertEqual(w.post("/api/contact/change",dict(payload,action="unknown"))[0],400)
+        self.assertEqual(w.post("/api/contact/change",dict(payload,peer=ACCOUNT))[0],403)
+        for actor in (EMAIL_ACTOR,TG_ACTOR):
+            self.assertTrue(h.runtime.actor_granted(actor,*DEST).result(5))
+        status,result=w.post("/api/contact/change",payload)
+        self.assertEqual(status,202)
+        self.assertTrue(result["operation"])
+        self.assertTrue(w.post("/api/contacts",{"generation":gen})[1]["contacts"][0]["blocked"])
+        for actor,job in zip((EMAIL_ACTOR,TG_ACTOR),jobs):
+            self.assertFalse(h.runtime.actor_granted(actor,*DEST).result(5))
+            self.assertEqual(h.runtime.job_status(actor,job.id).result(5).status,"cancelled")
+        self.assertEqual(w.post("/api/contact/change",dict(payload,action="unblock"))[0],202)
+        for actor in (EMAIL_ACTOR,TG_ACTOR):
+            self.assertFalse(h.runtime.actor_granted(actor,*DEST).result(5))
+        self.assertEqual(w.post("/api/contact/change",dict(payload,action="remove"))[0],202)
+        self.assertEqual(w.post("/api/contacts",{"generation":gen})[1]["contacts"],[])
+        self.assertEqual(w.post("/api/contact/change",dict(payload,action="add"))[0],202)
+        self.assertTrue(w.post("/api/contacts",{"generation":gen})[1]["contacts"][0]["in_contacts"])
+        ref=h.runtime.snapshot().connection
+        self.assertEqual(w.post("/api/disconnect",{"generation":gen})[0],200)
+        backup_gen=self.connect(h,w,"selfhost")
+        self.assertNotEqual(backup_gen,ref.generation)
+        self.assertEqual(w.post("/api/contact/change",payload)[0],403)
+        self.assertFalse(any(call[0]=="contact" for call in self.clients[-1].calls))
+
     def test_connect_is_one_attempt_and_stale_ref_rejected(self):
         self.gate=Event()
         self.addCleanup(self.gate.set)

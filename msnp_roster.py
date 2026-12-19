@@ -5,8 +5,12 @@ Remote roster entries are never local bridge authorizations.
 import hashlib
 import re
 from dataclasses import dataclass, replace
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
+from uuid import uuid4
 from msnp_wire import ProtocolError, encode
+
+LIST_BITS={"FL":1,"AL":2,"BL":4,"RL":8}
+CONTACT_ACTIONS=frozenset(("add","remove","block","unblock"))
 
 STATES=frozenset({"NLN","BSY","IDL","AWY","BRB","PHN","LUN","HDN","FLN"})
 
@@ -50,6 +54,8 @@ class Roster:
         self.version=None
         self.expected=None
         self.ping_pending=False
+        self.mutation=None
+        self.presence_ids={}
 
     def next_id(self):
         self.seq+=1
@@ -78,6 +84,123 @@ class Roster:
         self.ping_pending=True
         return encode("PNG")
 
+    def changing(self,peer):
+        return self.mutation is not None and self.mutation["peer"]==peer
+
+    def begin_change(self,action,peer):
+        if not isinstance(action,str) or action not in CONTACT_ACTIONS:
+            raise ValueError("Invalid contact action")
+        peer=address(peer)
+        if "%" in peer:
+            raise ValueError("Percent-escaped contact addresses are not supported")
+        if self.state!="online" or self.mutation is not None:
+            raise ProtocolError("Contact change unavailable or already pending")
+        c=self.contacts.get(peer)
+        flags=c.lists if c is not None else 0
+        if action=="add":
+            if flags & 4:
+                raise PermissionError("Unblock explicitly before adding")
+            if c is None and len(self.contacts)>=self.max_entries:
+                raise ProtocolError("Contact capacity reached")
+            wanted=[("ADD","FL",1),("ADD","AL",2)]
+        elif action=="remove":
+            wanted=[("REM","FL",1),("REM","AL",2)]
+        elif action=="block":
+            if c is None:
+                raise PermissionError("Contact not found")
+            # AL and BL can be mutually exclusive on some servers. Local
+            # traffic is disabled for the entire change, including the gap.
+            wanted=[("REM","AL",2),("ADD","BL",4)]
+        else:
+            if c is None or not flags & 4:
+                raise PermissionError("Contact is not blocked")
+            wanted=[("REM","BL",4)]
+            if flags & 1:
+                wanted.append(("ADD","AL",2))
+        steps=[(command,lst) for command,lst,bit in wanted
+               if bool(flags & bit)!=(command=="ADD")]
+        ident=uuid4().hex
+        if not steps:
+            return ident,None,("contact_changed",peer,action,ident)
+        self.mutation={"id":ident,"peer":peer,"action":action,"steps":steps,
+                       "wire":None,"confirmed":0,"rejected":False}
+        return ident,self._next_mutation_packet(),("contact_pending",peer,action,ident)
+
+    def _next_mutation_packet(self):
+        m=self.mutation
+        command,lst=m["steps"][0]
+        ident=self.next_id()
+        peer=m["peer"]
+        m["wire"]=ident
+        if command=="ADD":
+            c=self.contacts.get(peer)
+            name=quote(c.nickname if c is not None and c.nickname else peer,safe="")
+            if not name or len(name)>1024:
+                name=quote(peer,safe="")
+            return encode(command,ident,lst,peer,name)
+        return encode(command,ident,lst,peer)
+
+    def abandon_change(self):
+        m=self.mutation
+        self.mutation=None
+        if m is None:
+            return []
+        return [("contact_rejected" if m["rejected"] else "contact_unknown",
+                 m["peer"],m["action"],m["id"],m["confirmed"])]
+
+    def _apply_membership(self,command,lst,peer,nickname=None):
+        c=self.contacts.get(peer)
+        flags=c.lists if c is not None else 0
+        bit=LIST_BITS[lst]
+        if command=="ADD":
+            if c is None and len(self.contacts)>=self.max_entries:
+                raise ProtocolError("Contact capacity reached")
+            c=c or Contact(peer,peer,0,())
+            groups=(0,) if lst=="FL" and not flags & 1 and 0 in self.groups else c.groups
+            self.contacts[peer]=replace(c,lists=flags|bit,groups=groups,
+                                        nickname=nickname if nickname is not None else c.nickname)
+        elif c is not None:
+            remaining=flags & ~bit
+            if remaining:
+                self.contacts[peer]=replace(c,lists=remaining,
+                    groups=() if lst=="FL" else c.groups,
+                    presence="FLN" if lst=="FL" else c.presence)
+            else:
+                self.contacts.pop(peer)
+                self.presence_ids.pop(peer,None)
+
+    def _membership(self,frame):
+        a=frame.args
+        cmd=frame.command
+        if self.state!="online" or len(a)!=(5 if cmd=="ADD" else 4):
+            raise ProtocolError("Unexpected membership change")
+        ident,lst,serial,raw_peer=a[:4]
+        peer=address(raw_peer)
+        version=number(serial,4294967295)
+        if lst not in LIST_BITS or version<self.version:
+            raise ProtocolError("Invalid membership revision")
+        nickname=unquote(a[4]) if cmd=="ADD" else None
+        if ident=="0" and lst=="RL":
+            self._apply_membership(cmd,lst,peer,nickname)
+            self.version=version
+            return [("contact_request" if cmd=="ADD" else "contact_request_removed",peer)]
+        m=self.mutation
+        if (m is None or ident!=m["wire"] or peer!=m["peer"]
+                or (cmd,lst)!=m["steps"][0]):
+            raise ProtocolError("Unexpected membership acknowledgement")
+        self._apply_membership(cmd,lst,peer,nickname)
+        self.version=version
+        if (cmd,lst)==("ADD","FL"):
+            self.presence_ids[peer]=ident
+        elif (cmd,lst)==("REM","FL"):
+            self.presence_ids.pop(peer,None)
+        m["steps"].pop(0)
+        m["confirmed"]+=1
+        if m["steps"]:
+            return [("send",self._next_mutation_packet())]
+        self.mutation=None
+        return [("contact_changed",peer,m["action"],m["id"])]
+
     def handle(self,f):
         try:
             return self._handle(f)
@@ -92,6 +215,7 @@ class Roster:
         self.expected=None
         self.query_ids.clear()
         self.ping_pending=False
+        self.presence_ids.clear()
 
     def _handle(self,f):
         a=f.args
@@ -153,8 +277,13 @@ class Roster:
                 nick=None
             else:
                 if cmd=="ILN":
-                    if not a or a[0]!=self.change_id:
+                    if len(a)<3:
                         raise ProtocolError("Unexpected initial presence")
+                    acct=address(a[2])
+                    if a[0]!=self.change_id:
+                        if self.presence_ids.get(acct)!=a[0]:
+                            raise ProtocolError("Unexpected initial presence")
+                        self.presence_ids.pop(acct,None)
                     a=a[1:]
                 if len(a) not in (4,5) or a[0] not in STATES:
                     raise ProtocolError("Invalid presence")
@@ -169,8 +298,16 @@ class Roster:
                 raise ProtocolError("Unexpected ping response")
             self.ping_pending=False
             return [("pong",number(a[0],3600) if a else 60)]
-        elif cmd in ("ADD","REM","REA","ADG","RMG","REG","OUT"):
-            # A fresh authenticated full sync is required after a roster mutation.
+        elif cmd in ("ADD","REM"):
+            if self.state!="online":
+                self.invalidate()
+                return [("resync_required",)]
+            return self._membership(f)
+        elif cmd.isdigit() and self.mutation is not None and a and a[0]==self.mutation["wire"]:
+            self.mutation["rejected"]=True
+            self.invalidate()
+            return [("resync_required",)]
+        elif cmd in ("REA","ADG","RMG","REG","OUT"):
             self.invalidate()
             return [("resync_required",)]
         else:

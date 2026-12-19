@@ -32,7 +32,8 @@ class Dispatch:
 
     def eligible(self,peer):
         c=self.roster.contacts.get(peer)
-        return self.roster.state=="online" and c is not None and c.eligible and self.allowed(peer)
+        return (self.roster.state=="online" and not self.roster.changing(peer)
+                and c is not None and c.eligible and self.allowed(peer))
 
     def request(self,peer):
         peer=address(peer)

@@ -70,6 +70,26 @@ def check(chromium,screenshot=None):
                                              (PEER,"remote","<img id=remote-xss src=x>"))
                         expect(page.locator("#events")).to_contain_text("<img id=remote-xss src=x>",timeout=10000)
                         expect(page.locator("#remote-xss")).to_have_count(0)
+                        # Actual browser controls, authenticated loopback API
+                        # and owner runtime; only the external MSN transport is fake.
+                        new_peer="browser-fixture@example.invalid"
+                        page.locator("#new-contact").fill(new_peer)
+                        page.get_by_role("button",name="添加",exact=True).first.click()
+                        row=page.locator(".contact").filter(has_text=new_peer)
+                        expect(row).to_contain_text("联系人",timeout=10000)
+                        expect(row.get_by_role("button",name="选择",exact=True)).to_be_disabled()
+                        page.once("dialog",lambda dialog:dialog.accept())
+                        row.get_by_role("button",name="屏蔽",exact=True).click()
+                        expect(row).to_contain_text("已屏蔽",timeout=10000)
+                        page.once("dialog",lambda dialog:dialog.accept())
+                        row.get_by_role("button",name="解除屏蔽",exact=True).click()
+                        expect(row.get_by_role("button",name="屏蔽",exact=True)).to_be_visible(timeout=10000)
+                        page.set_viewport_size({"width":390,"height":844})
+                        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"),"contact controls mobile overflow"
+                        page.once("dialog",lambda dialog:dialog.accept())
+                        row.get_by_role("button",name="删除",exact=True).click()
+                        expect(row).to_have_count(0,timeout=10000)
+                        page.set_viewport_size({"width":1280,"height":850})
                         if screenshot:
                             page.screenshot(path=screenshot,full_page=True)
                         page.set_viewport_size({"width":390,"height":844})
@@ -85,7 +105,7 @@ def check(chromium,screenshot=None):
                         browser.close()
             finally:
                 web.close()
-    print("Management Chromium desktop/mobile, login, contact, chat, send/ACK, grant and lock checks passed.")
+    print("Management Chromium desktop/mobile, login, add/remove/block/unblock contact, chat, send/ACK, grant and lock checks passed.")
 
 
 if __name__=="__main__":

@@ -117,6 +117,10 @@ class ManagementAPI:
             _fields(b,("generation",))
             contacts = _await(r.contacts(self._ref(b)))
             return 200,{"contacts":[asdict(c) for c in contacts]}
+        if path=="/api/contact/change":
+            _fields(b,("generation","peer","action"))
+            ident=_await(r.change_contact(self._ref(b),b["action"],b["peer"]))
+            return 202,{"status":"requested","operation":ident}
         if path=="/api/open":
             _fields(b,("generation","peer"))
             _await(r.open_chat(self._ref(b),b["peer"]))

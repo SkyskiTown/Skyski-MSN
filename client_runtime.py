@@ -15,7 +15,7 @@ from math import isfinite
 from threading import Event as Signal, Lock, Thread, current_thread
 
 from connection_manager import AccountConfig, ConnectionManager, ConnectionRef, DeliveryRef
-from msnp_roster import address
+from msnp_roster import address, CONTACT_ACTIONS
 from msnp_wire import ProtocolError, text_payload
 from passport_twn import TicketError
 from outbox import DurableOutbox, RevisionConflict, actor_id, job_key, request_key, route
@@ -151,6 +151,9 @@ class ClientRuntime:
             if self._outbox is not None:
                 # Durable outcomes must not depend on an in-memory event cursor.
                 self._outbox.record_event(event)
+                if event.kind in ("contact_pending","contact_changed") and event.data[1] in ("remove","block"):
+                    ref=event.connection
+                    self._outbox.revoke_destination(ref.provider,ref.account,event.data[0])
                 if event.kind == "message":
                     ref = event.connection
                     grants = self._outbox.telegram_receive_grants(ref.provider,ref.account,event.data[0])
@@ -209,6 +212,15 @@ class ClientRuntime:
 
     def contacts(self, ref):
         return self._submit("contacts", self._ref(ref))
+
+    def change_contact(self,ref,action,peer):
+        if not isinstance(action,str) or action not in CONTACT_ACTIONS:
+            raise ValueError("Invalid contact action")
+        ref=self._ref(ref)
+        peer=address(peer)
+        if peer==ref.account:
+            raise PermissionError("Cannot change own contact")
+        return self._submit("change_contact",ref,action,peer)
 
     def chat_state(self, ref, peer):
         return self._submit("chat_state", self._ref(ref), address(peer))
@@ -400,6 +412,10 @@ class ClientRuntime:
                     raise PermissionError("Chat not ready or authorized")
                 self._budget.claim(ref.provider,ref.account,peer,body)
                 result, events = manager.send_text(*args)
+                self._publish(events)
+            elif name=="change_contact":
+                ref,action,peer=args
+                result,events=manager.change_contact(ref,action,peer)
                 self._publish(events)
             elif name in ("disconnect", "set_allowed_peers"):
                 self._publish(getattr(manager, name)(*args))

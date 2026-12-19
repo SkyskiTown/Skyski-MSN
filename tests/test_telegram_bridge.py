@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from concurrent.futures import Future
+from uuid import uuid4
+from dataclasses import replace
 
 from telegram_bot import TelegramBot, TelegramError
 from telegram_bridge import Binding, TelegramBridge, TelegramLedger
@@ -96,12 +98,38 @@ class BridgeClient(Stub):
     def __init__(self,*a,**kw):
         super().__init__(*a,**kw)
         self.ready=False
+        self.roster_fixture={PEER:ContactView(PEER,"Nick","NLN",True,True)}
     def contacts(self):
         self.check()
-        return (ContactView(PEER,"Nick","NLN",PEER in self.allowed,PEER in self.allowed),)
+        return tuple(replace(c,allowed=c.account in self.allowed,
+                             eligible=c.in_contacts and not c.blocked and c.account in self.allowed)
+                     for c in self.roster_fixture.values())
+    def change_contact(self,action,peer):
+        self.check()
+        if not self.online or peer==self.account:
+            raise PermissionError()
+        c=self.roster_fixture.get(peer,ContactView(peer,peer,"FLN",False,False,False))
+        ident=uuid4().hex
+        if action=="add" and not c.blocked:
+            self.roster_fixture[peer]=replace(c,in_contacts=True)
+        elif action=="block" and peer in self.roster_fixture:
+            self.roster_fixture[peer]=replace(c,blocked=True)
+        elif action=="unblock" and c.blocked:
+            self.roster_fixture[peer]=replace(c,blocked=False)
+        elif action=="remove":
+            if c.blocked:self.roster_fixture[peer]=replace(c,in_contacts=False)
+            else:self.roster_fixture.pop(peer,None)
+        else:
+            raise PermissionError()
+        self.calls.append(("contact",action,peer))
+        return ident,[("contact_pending",peer,action,ident),("contact_changed",peer,action,ident)]
+    def can_send(self,peer):
+        c=self.roster_fixture.get(peer)
+        return bool(c and c.in_contacts and not c.blocked and super().can_send(peer))
     def chat_state(self,peer):
         self.check()
-        if peer not in self.allowed:
+        c=self.roster_fixture.get(peer)
+        if peer not in self.allowed or c is None or not c.in_contacts or c.blocked:
             return "unavailable"
         return "ready" if self.ready else "idle"
     def open_chat(self,peer):

@@ -32,6 +32,9 @@ class ContactView:
     presence: str
     allowed: bool
     eligible: bool
+    in_contacts: bool = True
+    blocked: bool = False
+    changing: bool = False
 
 
 @dataclass
@@ -75,6 +78,7 @@ class MsnClient:
         self.sessions = {}
         self._request_deadline = None
         self._sync_deadline = None
+        self._mutation_deadline = None
         self._ping_deadline = None
         self._next_ping = None
         self._used = False
@@ -133,8 +137,29 @@ class MsnClient:
             raise ProtocolError("Contact snapshot not synchronized")
         return tuple(ContactView(c.account, c.nickname, c.presence,
                                  c.account in self._allowed,
-                                 c.eligible and c.account in self._allowed)
+                                 self.dispatch.eligible(c.account),bool(c.lists & 1),
+                                 bool(c.lists & 4),self.roster.changing(c.account))
                      for c in sorted(self.roster.contacts.values(), key=lambda c: c.account))
+
+    def change_contact(self,action,peer):
+        peer=address(peer)
+        if peer==self.account:
+            raise PermissionError("Cannot change own contact")
+        if not self.online:
+            raise ProtocolError("Contact snapshot not synchronized")
+        ident,packet,event=self.roster.begin_change(action,peer)
+        events=[event]
+        if packet is not None or action in ("remove","block"):
+            self.dispatch.invalidate_revoked(self._allowed-{peer})
+            events.extend(self._drop(peer))
+        if packet is not None:
+            try:
+                self.ns.send(packet)
+                self._mutation_deadline=time.monotonic()+30
+            except BaseException:
+                self.last_close_events=events+self.close()
+                raise
+        return ident,events
 
     def set_allowed_peers(self, peers):
         """Explicit local authorization, independent of server contact flags."""
@@ -257,6 +282,11 @@ class MsnClient:
             elif kind in ("cancelled", "rejected"):
                 self._request_deadline = None
                 events.append(event)
+            elif kind == "contact_changed":
+                self._mutation_deadline=None
+                events.append(event)
+            elif kind in ("contact_request","contact_request_removed"):
+                events.append(event)
             elif kind == "presence":
                 events.append(event)
                 if event[2] == "FLN":
@@ -301,7 +331,7 @@ class MsnClient:
                     except (OSError, ProtocolError):
                         events.extend(self._drop(peer))
             now = time.monotonic()
-            for deadline in (self._sync_deadline, self._ping_deadline, self._request_deadline):
+            for deadline in (self._sync_deadline, self._ping_deadline, self._request_deadline,self._mutation_deadline):
                 if deadline is not None and now >= deadline:
                     raise ProtocolError("Notification operation timed out")
             for peer, chat in tuple(self.sessions.items()):
@@ -323,7 +353,9 @@ class MsnClient:
         if self.ns is not None:
             self.ns.close()
             self.ns = None
+        events.extend(self.roster.abandon_change())
         self.roster.invalidate()
+        self._mutation_deadline=None
         if self.dispatch is not None:
             self.dispatch.pending = None
         return events

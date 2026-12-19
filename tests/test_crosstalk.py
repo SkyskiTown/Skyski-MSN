@@ -133,6 +133,104 @@ class DirectTests(unittest.TestCase):
         self.client.open_chat(PEER)
         self.expect(1864, b"XFR 8 SB\r\n")
 
+    def test_contact_add_remove_and_server_ack(self):
+        self.ready()
+        peer="new@example.invalid"
+        ident,events=self.client.change_contact("add",peer)
+        self.assertEqual(events,[("contact_pending",peer,"add",ident)])
+        self.expect(1864,b"ADD 7 FL new@example.invalid new%40example.invalid\r\n")
+        self.assertNotIn(peer,self.client.roster.contacts)
+        self.feed(1864,b"ADD 7 FL 2 new@example.invalid New\r\n")
+        self.assertEqual(self.client.poll(),[])
+        self.expect(1864,b"ADD 8 AL new@example.invalid New\r\n")
+        self.assertTrue(self.client.roster.changing(peer))
+        self.feed(1864,b"ILN 7 NLN new@example.invalid New 0\r\nADD 8 AL 3 new@example.invalid New\r\n")
+        self.assertEqual(self.client.poll(),[("presence",peer,"NLN")])
+        self.assertEqual(self.client.poll(),[("contact_changed",peer,"add",ident)])
+        c=next(c for c in self.client.contacts() if c.account==peer)
+        self.assertTrue(c.in_contacts)
+        self.assertFalse(c.allowed)
+        self.assertFalse(c.eligible) # owner allowlist is independent
+        with self.assertRaises(PermissionError):
+            self.client.open_chat(peer)
+        ident,_=self.client.change_contact("remove",peer)
+        self.expect(1864,b"REM 9 FL new@example.invalid\r\n")
+        self.feed(1864,b"REM 9 FL 4 new@example.invalid\r\n")
+        self.client.poll()
+        self.expect(1864,b"REM 10 AL new@example.invalid\r\n")
+        self.feed(1864,b"REM 10 AL 5 new@example.invalid\r\n")
+        self.assertEqual(self.client.poll(),[("contact_changed",peer,"remove",ident)])
+        self.assertNotIn(peer,self.client.roster.contacts)
+
+    def test_block_closes_chat_and_pending_delivery_then_unblock(self):
+        self.ready();self.outgoing()
+        self.client.send_text(PEER,"unconfirmed")
+        # Read the outgoing message so the fixture never relies on a buffered write.
+        self.sockets[1865][1].recv(4096)
+        ident,events=self.client.change_contact("block",PEER)
+        self.assertIn(("unknown",PEER,"3"),events)
+        self.assertIn(("closed",PEER),events)
+        self.assertFalse(self.client.can_send(PEER))
+        with self.assertRaises(ProtocolError):
+            self.client.change_contact("remove",PEER)
+        self.expect(1864,f"REM 8 AL {PEER}\r\n".encode())
+        self.feed(1864,f"REM 8 AL 2 {PEER}\r\n".encode())
+        self.client.poll()
+        self.expect(1864,f"ADD 9 BL {PEER} %E5%A5%BD%E5%8F%8B\r\n".encode())
+        self.feed(1864,f"ADD 9 BL 3 {PEER} 好友\r\n".encode())
+        self.assertEqual(self.client.poll(),[("contact_changed",PEER,"block",ident)])
+        self.assertTrue(self.client.contacts()[0].blocked)
+        self.assertFalse(self.client.contacts()[0].eligible)
+        with self.assertRaises(PermissionError):
+            self.client.change_contact("add",PEER)
+        ident,_=self.client.change_contact("unblock",PEER)
+        self.expect(1864,f"REM 10 BL {PEER}\r\n".encode())
+        self.feed(1864,f"REM 10 BL 4 {PEER}\r\n".encode())
+        self.client.poll()
+        self.expect(1864,f"ADD 11 AL {PEER} %E5%A5%BD%E5%8F%8B\r\n".encode())
+        self.feed(1864,f"ADD 11 AL 5 {PEER} 好友\r\n".encode())
+        self.assertEqual(self.client.poll(),[("contact_changed",PEER,"unblock",ident)])
+        self.assertFalse(self.client.contacts()[0].blocked)
+        self.assertTrue(self.client.contacts()[0].eligible)
+
+    def test_contact_rejection_partial_change_requires_reconnect(self):
+        self.ready()
+        ident,_=self.client.change_contact("block",PEER)
+        self.expect(1864,f"REM 7 AL {PEER}\r\n".encode())
+        self.feed(1864,f"REM 7 AL 2 {PEER}\r\n".encode());self.client.poll()
+        self.expect(1864,f"ADD 8 BL {PEER} %E5%A5%BD%E5%8F%8B\r\n".encode())
+        self.feed(1864,b"201 8\r\n")
+        with self.assertRaises(ProtocolError):
+            self.client.poll()
+        self.assertEqual(self.client.last_close_events,[("contact_rejected",PEER,"block",ident,1)])
+        self.assertFalse(self.client.connected)
+
+    def test_wrong_contact_ack_and_disconnect_are_unknown_not_success(self):
+        self.ready()
+        ident,_=self.client.change_contact("remove",PEER)
+        self.expect(1864,f"REM 7 FL {PEER}\r\n".encode())
+        self.feed(1864,b"REM 7 FL 2 wrong@example.invalid\r\n")
+        with self.assertRaises(ProtocolError):
+            self.client.poll()
+        self.assertEqual(self.client.last_close_events,[("contact_unknown",PEER,"remove",ident,0)])
+        self.assertFalse(self.client.connected)
+
+    def test_reverse_request_never_adds_or_grants_contact(self):
+        self.ready()
+        peer="new@example.invalid"
+        self.feed(1864,b"ADD 0 RL 2 new@example.invalid New\r\n")
+        self.assertEqual(self.client.poll(),[("contact_request",peer)])
+        c=next(c for c in self.client.contacts() if c.account==peer)
+        self.assertFalse(c.in_contacts)
+        self.assertFalse(c.eligible)
+        self.feed(1864,b"REM 0 RL 3 new@example.invalid\r\n")
+        self.assertEqual(self.client.poll(),[("contact_request_removed",peer)])
+        self.assertNotIn(peer,self.client.roster.contacts)
+        with self.assertRaises(PermissionError):
+            self.client.change_contact("add",ACCOUNT)
+        with self.assertRaises(ValueError):
+            self.client.change_contact("add","a%62@example.invalid")
+
     def test_unauthorized_invitation_never_connects(self):
         self.ready()
         self.client.set_allowed_peers([])

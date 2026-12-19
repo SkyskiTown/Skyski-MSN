@@ -165,6 +165,16 @@ class ConnectionManager:
     def contacts(self, ref):
         return self._require(ref).contacts()
 
+    def change_contact(self,ref,action,peer):
+        client=self._require(ref)
+        try:
+            ident,raw=client.change_contact(action,peer)
+        except BaseException:
+            if not client.connected:
+                self._finish(ref,client.last_close_events)
+            raise
+        return ident,self._events(ref,raw)
+
     def open_chat(self, ref, peer):
         client = self._require(ref)
         try:
