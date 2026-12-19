@@ -82,7 +82,7 @@ class ConsoleTests(unittest.TestCase):
             return "hidden-fixture-password"
         status = run_console(parse_config(json.dumps(config_value()).encode()),
                              input_fn=lambda _: next(commands), password_fn=password,
-                             output=output.append, runtime_factory=lambda *_: runtime)
+                             output=output.append, runtime_factory=lambda *_,**__: runtime)
         self.assertEqual(status, 0)
         self.assertTrue(runtime.closed)
         self.assertNotIn("hidden-fixture-password", "\n".join(output))

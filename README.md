@@ -18,6 +18,7 @@
 - `outbox.py`：可选 SQLite 持久化任务、Email/Telegram 用户独立 MSN 授权、幂等请求、一次性派发及 ACK 状态；不自动启用或重投未知任务。
 - `telegram_bot.py` 与 `telegram_bridge.py`：Telegram Bot API HTTPS 客户端、显式私聊绑定以及双向桥接适配器；仅离线回归通过，未进行真实 Bot 联调。
 - `email_adapter.py`：兼容现有 Suite Email 私有 IM 接口、双密钥与独立授权、版本冲突、整用户撤权、队列派发及出站状态。入站历史、旧 UI 请求去重及完整 Email/Console 联调仍待开发。
+- `outbound_policy.py`：参考 CrossTalk 条款的本地统一出站检查及防刷屏规则，支持管理员追加短语和域名拒绝清单。见 [MSN 出站内容规则](docs/OUTBOUND-POLICY.md)。
 - `unified_host.py` 与 `management_web.py`：单一 MSN runtime、Email 和 Telegram 工作线程、本机 Web 管理及显式连接，默认不登录；Dockerfile / Compose 为 Debian/Linux 开发部署。
 - `client_config.py` 与 `msn_console.py`：无密码配置与本地交互式诊断入口，用于后续经许可的真实服务普通功能联调；没有 Web 监听或默认登录。
 - `passport_twn.py`：明确指定 HTTPS 认证地址，证书和主机名验证、不跟随认证重定向。

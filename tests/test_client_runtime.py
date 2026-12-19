@@ -381,6 +381,11 @@ class RuntimeWireTest(unittest.TestCase):
         feed(1865, f"USR 1 OK {ACCOUNT} Bot\r\nCAL 2 RINGING 23\r\nJOI {PEER} Nick\r\n".encode())
         expect(1865, f"CAL 2 {PEER}\r\n".encode())
         wait_for(lambda: any(e.kind == "ready" for e in r.events().records))
+        with self.assertRaises(RuntimeOperationError) as rejected:
+            r.send_text(ref, PEER, "I will kill you").result(5)
+        self.assertEqual(rejected.exception.code,"policy_blocked")
+        # The next MSG must still have transaction 3; blocked text may not
+        # consume a transaction or touch the actual local protocol stream.
         delivery = r.send_text(ref, PEER, "hello").result(5)
         body = b"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nhello"
         expect(1865, f"MSG 3 A {len(body)}\r\n".encode()+body)

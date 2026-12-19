@@ -36,7 +36,7 @@ COMMANDS = ("status | connect crosstalk | connect selfhost | contacts | open <pe
 def run_console(config, *, input_fn=input, password_fn=hidden_password, output=print,
                 runtime_factory=ClientRuntime):
     """Run local diagnostic commands. The selected connection is explicit."""
-    runtime = runtime_factory(config.primary, config.backup).start()
+    runtime = runtime_factory(config.primary, config.backup,outbound_policy=config.outbound_policy).start()
     profiles = {"crosstalk": config.primary}
     if config.backup:
         profiles["selfhost"] = config.backup

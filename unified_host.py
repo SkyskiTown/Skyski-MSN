@@ -72,7 +72,7 @@ class UnifiedHost:
             raise ValueError("Validated MSN config required")
         self.config = config
         self.folder = private_directory(state_dir)
-        self.runtime = _runtime_factory(config.primary,config.backup,outbox_path=self.folder/"outbox.sqlite")
+        self.runtime = _runtime_factory(config.primary,config.backup,outbox_path=self.folder/"outbox.sqlite",outbound_policy=config.outbound_policy)
         self.telegram = telegram
         self.bot = None
         if telegram is not None:

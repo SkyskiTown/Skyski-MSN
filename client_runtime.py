@@ -19,6 +19,7 @@ from msnp_roster import address
 from msnp_wire import ProtocolError, text_payload
 from passport_twn import TicketError
 from outbox import DurableOutbox, RevisionConflict, actor_id, job_key, request_key, route
+from outbound_policy import DEFAULT_POLICY, OutboundPolicy, PolicyRejected, SendBudget
 
 
 class RuntimeOperationError(RuntimeError):
@@ -68,6 +69,8 @@ class _Command:
 
 
 def _error_code(exc):
+    if isinstance(exc, PolicyRejected):
+        return exc.code
     if isinstance(exc, TicketError):
         return "authentication_failed"
     if isinstance(exc, PermissionError):
@@ -93,7 +96,7 @@ class ClientRuntime:
     """
 
     def __init__(self, primary, backup=None, *, command_capacity=64, event_capacity=2048,
-                 outbox_path=None, _manager_factory=ConnectionManager):
+                 outbox_path=None, outbound_policy=DEFAULT_POLICY, _manager_factory=ConnectionManager):
         if not isinstance(primary, AccountConfig) or primary.profile.provider != "crosstalk":
             raise ValueError("Primary CrossTalk account required")
         if backup is not None and (not isinstance(backup, AccountConfig)
@@ -103,6 +106,10 @@ class ClientRuntime:
             raise ValueError("Invalid command capacity")
         if type(event_capacity) is not int or not 1 <= event_capacity <= 65536:
             raise ValueError("Invalid event capacity")
+        if not isinstance(outbound_policy,OutboundPolicy):
+            raise ValueError("Invalid outbound policy")
+        self._policy=outbound_policy
+        self._budget=SendBudget()
         self._primary, self._backup = primary, backup
         self._factory = _manager_factory
         self._outbox_path = outbox_path
@@ -329,6 +336,8 @@ class ClientRuntime:
             raise PermissionError("Job belongs to a different connection")
         if job.status != "pending":
             return False
+        if self._outbox.pending_body(actor,job_id) is None:
+            return False
         if not self._outbox.granted(actor,job.provider,job.account,job.peer):
             return False
         if manager.chat_state(ref,job.peer) != "idle":
@@ -346,6 +355,15 @@ class ClientRuntime:
         # send immediately. The owner thread serializes revocation and send.
         if not manager.can_send(ref, job.peer):
             raise ProtocolError("Chat is not ready or authorized")
+        body=self._outbox.pending_body(actor,job_id)
+        if body is None:
+            return self._outbox.status(actor,job_id)
+        try:
+            self._budget.claim(ref.provider,ref.account,job.peer,body)
+        except PolicyRejected as exc:
+            rejected=self._outbox.reject(actor,job_id,exc.code)
+            self._append("outbound_rejected",ref,error=exc.code)
+            return rejected
         reserved = self._outbox.reserve(actor, job_id, ref)
         if reserved is None:
             return self._outbox.status(actor, job_id)
@@ -371,6 +389,11 @@ class ClientRuntime:
                 result = manager.connect(args[0], password=args[1], allow_legacy_tcp=True)
                 self._append("connected", result)
             elif name == "send_text":
+                ref,peer,body=args
+                self._policy.check(body)
+                if ref!=manager.active or not manager.can_send(ref,peer):
+                    raise PermissionError("Chat not ready or authorized")
+                self._budget.claim(ref.provider,ref.account,peer,body)
                 result, events = manager.send_text(*args)
                 self._publish(events)
             elif name in ("disconnect", "set_allowed_peers"):
@@ -428,7 +451,7 @@ class ClientRuntime:
         fatal = None
         try:
             if self._outbox_path is not None:
-                self._outbox = DurableOutbox(self._outbox_path)
+                self._outbox = DurableOutbox(self._outbox_path,outbound_policy=self._policy)
                 self._outbox.configure_email_routes(
                     (cfg.profile.provider,cfg.account,peer)
                     for cfg in (self._primary,self._backup) if cfg is not None

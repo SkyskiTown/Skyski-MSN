@@ -18,6 +18,7 @@ from msnp_transport import WireConnection
 from msnp_wire import ProtocolError
 from passport_twn import PassportTicketProvider
 from service_profile import ServiceProfile
+from outbound_policy import DEFAULT_POLICY
 
 def _resolve(host):
     records = socket.getaddrinfo(host, 1863, socket.AF_INET, socket.SOCK_STREAM)
@@ -192,6 +193,7 @@ class MsnClient:
         peer = address(peer)
         if not self.online or not self.dispatch.eligible(peer) or peer not in self.sessions:
             raise PermissionError("Peer not authorized or session unavailable")
+        DEFAULT_POLICY.check(text)
         chat = self.sessions[peer]
         ident, packet = chat.session.send(text)
         try:

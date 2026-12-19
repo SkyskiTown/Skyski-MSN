@@ -127,6 +127,8 @@ class EmailAPI:
         except (ValueError,TypeError,KeyError,ProtocolError):
             return 400,{"error":"invalid request"}
         except RuntimeOperationError as exc:
+            if exc.code in ("policy_blocked","rate_limited"):
+                return 403,{"error":exc.code}
             status = {"not_allowed":403,"invalid_input":400,"protocol_error":400,"conflict":409}.get(exc.code,503)
             return status,{"error":"request rejected" if status!=503 else "service unavailable"}
         except (TimeoutError,CancelledError):
@@ -167,6 +169,8 @@ class EmailAPI:
             # updated Email caller may supply a durable request ID.
             request = b["request_id"] if "request_id" in b else "email:"+uuid4().hex
             job = _await(r.email_enqueue(_actor(b["actor"]),*self._destination(b),request,b["body"]))
+            if job.rejection:
+                return 403,{"error":job.rejection,"job":job.id,"status":"cancelled"}
             return 202,{"job":job.id,"status":_delivery_status(job.status)}
         if path == "/v1/im/history":
             _fields(b,("actor","platform","address"),("limit",))
@@ -174,8 +178,10 @@ class EmailAPI:
                                           _integer(b.get("limit",50),1,100)))
             # Outbox intentionally does not retain sent message bodies. Do
             # not reconstruct them or grant access to another actor's history.
-            return 200,{"incoming":[],"outgoing":[{"job":j.id,"body":"[消息正文未保留]",
+            return 200,{"incoming":[],"outgoing":[{"job":j.id,"body":("[内容规则拦截，未发送]" if j.rejection=="policy_blocked" else
+                                      "[防刷屏限制，未发送]" if j.rejection=="rate_limited" else "[消息正文未保留]"),
                 "status":_delivery_status(j.status),
+                "rejection":j.rejection,
                 "created_at":datetime.fromtimestamp(j.created_at,timezone.utc).strftime("%Y-%m-%d %H:%M:%S")}
                 for j in jobs]}
         return 404,{"error":"not found"}
@@ -294,7 +300,7 @@ def main(argv=None):
     thread = None
     try:
         config = load_config(args.config)
-        runtime = ClientRuntime(config.primary,config.backup,outbox_path=args.outbox)
+        runtime = ClientRuntime(config.primary,config.backup,outbox_path=args.outbox,outbound_policy=config.outbound_policy)
         api = EmailAPI(runtime,config,os.environ.get("BRIDGE_IM_GATEWAY_KEY"),os.environ.get("BRIDGE_IM_ADMIN_KEY"))
         _integer(args.port,1,65535)
         server = EmailServer(api,args.port)

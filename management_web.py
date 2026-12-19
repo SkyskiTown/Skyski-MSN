@@ -79,7 +79,7 @@ class ManagementAPI:
         except (ValueError,TypeError,KeyError,ProtocolError):
             return 400,{"error":"invalid_request"}
         except RuntimeOperationError as exc:
-            return {"conflict":409,"not_allowed":403,"invalid_input":400,"protocol_error":400}.get(exc.code,503),{"error":exc.code}
+            return {"conflict":409,"policy_blocked":403,"rate_limited":429,"not_allowed":403,"invalid_input":400,"protocol_error":400}.get(exc.code,503),{"error":exc.code}
         except EventGap as exc:
             return 409,{"error":"event_gap","oldest":exc.oldest,"latest":exc.latest}
         except (CancelledError,TimeoutError):

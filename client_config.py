@@ -5,6 +5,7 @@ from pathlib import Path
 
 from connection_manager import AccountConfig
 from service_profile import ServiceProfile
+from outbound_policy import OutboundPolicy, DEFAULT_POLICY
 
 MAX_CONFIG_BYTES = 65536
 
@@ -13,6 +14,7 @@ MAX_CONFIG_BYTES = 65536
 class ClientConfig:
     primary: AccountConfig
     backup: AccountConfig | None = None
+    outbound_policy: OutboundPolicy = DEFAULT_POLICY
 
 
 def _pairs(pairs):
@@ -66,10 +68,14 @@ def parse_config(raw):
         value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_pairs, parse_constant=_no_constant)
     except (UnicodeError, ValueError, RecursionError):
         raise ValueError("Invalid configuration JSON") from None
-    if not isinstance(value, dict) or set(value) - {"crosstalk", "selfhost"} or "crosstalk" not in value:
+    if not isinstance(value, dict) or set(value) - {"crosstalk", "selfhost", "outbound_policy"} or "crosstalk" not in value:
         raise ValueError("Expected primary CrossTalk and optional self-host configuration")
+    policy=value.get("outbound_policy",{})
+    if not isinstance(policy,dict) or set(policy)-{"blocked_phrases","blocked_domains"}:
+        raise ValueError("Invalid outbound policy configuration")
+    outbound=OutboundPolicy(tuple(_array(policy,"blocked_phrases")),tuple(_array(policy,"blocked_domains")))
     return ClientConfig(_account(value["crosstalk"], "crosstalk"),
-                        _account(value["selfhost"], "selfhost") if "selfhost" in value else None)
+                        _account(value["selfhost"], "selfhost") if "selfhost" in value else None,outbound)
 
 
 def load_config(path):

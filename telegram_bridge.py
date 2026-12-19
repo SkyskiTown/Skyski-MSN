@@ -177,7 +177,7 @@ class TelegramBridge:
                 except RuntimeOperationError as exc:
                     # Denied actor messages are intentionally rejected, not
                     # retried later after a grant is created.
-                    if exc.code != "not_allowed":
+                    if exc.code not in ("not_allowed","policy_blocked","rate_limited"):
                         raise
                 else:
                     accepted += 1

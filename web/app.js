@@ -64,7 +64,7 @@ async function refresh(){
   }catch(e){if(session===epoch){if(e.status===401)lock();else feedback("刷新失败："+e.message)}}
   finally{refreshing=false}
 }
-async function action(fn){if(busy||!key)return;busy=true;const session=epoch;if(snapshot)renderStatus(snapshot);try{await fn(session)}catch(e){if(session===epoch){feedback("操作未确认："+e.message+"。请先查看状态，不要直接重发。")}}finally{busy=false;if(session===epoch){if(snapshot)renderStatus(snapshot);await refresh()}}}
+async function action(fn){if(busy||!key)return;busy=true;const session=epoch;if(snapshot)renderStatus(snapshot);try{await fn(session)}catch(e){if(session===epoch){feedback(e.message==="policy_blocked"?"消息被本地内容规则阻止，未发送。":e.message==="rate_limited"?"消息超过防刷屏限制，未发送。":"操作未确认："+e.message+"。请先查看状态，不要直接重发。")}}finally{busy=false;if(session===epoch){if(snapshot)renderStatus(snapshot);await refresh()}}}
 function lock(){epoch++;key="";snapshot=null;cursor=0;gap=null;$("key").value=$("password").value=$("body").value=$("peer").value="";$("consent").checked=false;$("events").replaceChildren();$("contacts").replaceChildren();$("bindings").replaceChildren();$("adapters").replaceChildren();$("service").replaceChildren();$("endpoint").textContent="";$("resync").hidden=true;$("workspace").hidden=true;$("unlock").hidden=false;$("state").textContent="未解锁";feedback("");clearInterval(timer);timer=null}
 $("unlock-form").addEventListener("submit",async event=>{
   event.preventDefault();if(key||busy)return;key=$("key").value;$("key").value="";epoch++;const session=epoch;

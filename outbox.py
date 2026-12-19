@@ -19,6 +19,7 @@ from uuid import uuid4
 from connection_manager import ConnectionRef, DeliveryRef
 from msnp_roster import address
 from msnp_wire import ProtocolError, text_payload
+from outbound_policy import DEFAULT_POLICY, OutboundPolicy, PolicyRejected
 
 
 def actor_id(value):
@@ -59,6 +60,7 @@ class JobView:
     status: str
     created_at: int
     updated_at: int
+    rejection: str | None = None
 
 
 def _private_file(path):
@@ -109,7 +111,10 @@ _EMAIL_SCHEMA = (
 class DurableOutbox:
     """Owned by one thread/process. Close explicitly; no external DB writers."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, outbound_policy=DEFAULT_POLICY):
+        if not isinstance(outbound_policy,OutboundPolicy):
+            raise ValueError("Invalid outbound policy")
+        self._policy=outbound_policy
         path = Path(path).expanduser().resolve()
         lock_path = path.with_name(path.name + ".owner.sqlite")
         self._lock = self._db = None
@@ -139,9 +144,19 @@ class DurableOutbox:
                     for statement in _EMAIL_SCHEMA:
                         db.execute(statement)
                     db.execute("PRAGMA user_version=2")
-                elif version != 2:
+                if version in (0,1,2):
+                    db.execute("ALTER TABLE jobs ADD COLUMN rejection TEXT CHECK(rejection IS NULL OR rejection IN ('policy_blocked','rate_limited'))")
+                    db.execute("PRAGMA user_version=3")
+                elif version!=3:
                     raise ValueError("Unsupported outbox schema")
                 self._recover(db)
+                # A former version/config may have queued content now blocked.
+                # Cancel without network access, before starting any adapter.
+                for row in db.execute("SELECT id,body FROM jobs WHERE status='pending'").fetchall():
+                    try:
+                        self._policy.check(row["body"])
+                    except PolicyRejected as exc:
+                        self._reject_pending(db,row["id"],exc.code)
         except BaseException:
             self._release()
             raise
@@ -185,7 +200,7 @@ class DurableOutbox:
     @staticmethod
     def _view(row):
         return JobView(*(row[k] for k in ("id","actor","provider","account","peer","request_id",
-                                          "status","created_at","updated_at")))
+                                          "status","created_at","updated_at","rejection")))
 
     @staticmethod
     def _owned(db, actor, job_id):
@@ -409,6 +424,7 @@ class DurableOutbox:
             grant = self._grant(db, actor, destination)
             if grant is None or not grant["enabled"]:
                 raise PermissionError("No independent MSN send grant")
+            self._policy.check(text)
             if db.execute("SELECT count(*) FROM jobs WHERE status='pending'").fetchone()[0] >= 10000:
                 raise ProtocolError("Outbox pending capacity reached")
             if db.execute("SELECT count(*) FROM jobs WHERE actor=? AND status='pending'", (actor,)).fetchone()[0] >= 1000:
@@ -442,6 +458,32 @@ class DurableOutbox:
                        (int(time.time()), job_id))
             return self._view(self._owned(db, actor, job_id))
 
+    @staticmethod
+    def _reject_pending(db,job_id,code):
+        db.execute("""UPDATE jobs SET status='cancelled',body=NULL,rejection=?,updated_at=?
+                      WHERE id=? AND status='pending'""",(code,int(time.time()),job_id))
+
+    def reject(self,actor,job_id,code):
+        if code not in ("policy_blocked","rate_limited"):
+            raise ValueError("Invalid rejection")
+        with self._tx() as db:
+            self._owned(db,actor_id(actor),job_key(job_id))
+            self._reject_pending(db,job_id,code)
+            return self._view(self._owned(db,actor,job_id))
+
+    def pending_body(self,actor,job_id):
+        """Trusted owner-thread preflight; never expose through a user API."""
+        with self._tx() as db:
+            row=self._owned(db,actor_id(actor),job_key(job_id))
+            if row["status"]!="pending":
+                return None
+            try:
+                self._policy.check(row["body"])
+            except PolicyRejected as exc:
+                self._reject_pending(db,job_id,exc.code)
+                return None
+            return row["body"]
+
     def reserve(self, actor, job_id, ref):
         """Commit a one-shot dispatch marker BEFORE touching a network socket.
 
@@ -461,6 +503,11 @@ class DurableOutbox:
             if grant is None or not grant["enabled"] or grant["epoch"] != row["grant_epoch"]:
                 db.execute("UPDATE jobs SET status='cancelled',body=NULL,updated_at=? WHERE id=?",
                            (int(time.time()), job_id))
+                return None
+            try:
+                self._policy.check(row["body"])
+            except PolicyRejected as exc:
+                self._reject_pending(db,job_id,exc.code)
                 return None
             db.execute("""UPDATE jobs SET status='dispatching',body=NULL,connection_generation=?,updated_at=?
                           WHERE id=?""", (ref.generation, int(time.time()), job_id))
