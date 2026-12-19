@@ -227,6 +227,64 @@ class AutoContactWire(unittest.TestCase):
         self.assertEqual(next(c for c in self.r.contacts(self.ref).result(5)
                               if c.account==PEER).presence,"UNK")
 
+    def test_crossed_tg_invitation_preserves_ack_and_unknown_across_chat_reopen(self):
+        self.sb_first=1865
+        self.sb_ports=iter((1868,1867))
+        self.activate()
+        self.assertEqual(self.tg("first queued message"),1)
+        first=self.r.pending_jobs(ACTOR).result(5)[0]
+        self.assertEqual(self.bridge.dispatch_pending(),0)
+        self.expect(1864,b"XFR 9 SB\r\n")
+        # The other MSN client invites before our NS redirect arrives.
+        self.chat(1868)
+        self.feed(1864,b"XFR 9 SB 8.8.4.4:1865 CKI unused-ticket\r\n")
+        wait_for(lambda:self.events("ready") and self.events("cancelled"))
+        self.assertEqual(self.bridge.dispatch_pending(),1)
+        payload=text_payload("first queued message")
+        self.expect(1868,f"MSG 2 A {len(payload)}\r\n".encode()+payload)
+        self.rng(1867)
+        self.barrier(12)
+        self.assertEqual(self.opened,[1863,1864,1865,1868])
+        self.assertEqual(self.r.job_status(ACTOR,first.id).result(5).status,"awaiting_ack")
+        self.feed(1868,b"ACK 2\r\n")
+        wait_for(lambda:self.r.job_status(ACTOR,first.id).result(5).status=="sent")
+
+        self.assertEqual(self.tg("unconfirmed second message"),1)
+        second=self.r.pending_jobs(ACTOR).result(5)[0]
+        self.assertEqual(self.bridge.dispatch_pending(),1)
+        payload=text_payload("unconfirmed second message")
+        self.expect(1868,f"MSG 3 A {len(payload)}\r\n".encode()+payload)
+        self.feed(1868,f"BYE {PEER}\r\n".encode())
+        wait_for(lambda:self.r.job_status(ACTOR,second.id).result(5).status=="unknown")
+        self.assertEqual(self.bridge.dispatch_pending(),0)
+
+        # A fresh incoming chat starts with the same wire transaction IDs.
+        # Old unknown deliveries must never become sent or be replayed.
+        self.chat(1867)
+        wait_for(lambda:len(self.events("ready"))==2)
+        self.assertEqual(self.tg("third message on fresh chat"),1)
+        third=self.r.pending_jobs(ACTOR).result(5)[0]
+        self.assertEqual(self.bridge.dispatch_pending(),1)
+        payload=text_payload("third message on fresh chat")
+        self.expect(1867,f"MSG 2 A {len(payload)}\r\n".encode()+payload)
+        self.feed(1867,b"ACK 2\r\n")
+        wait_for(lambda:self.r.job_status(ACTOR,third.id).result(5).status=="sent")
+        self.assertEqual(self.tg("fourth message reuses old unknown wire id"),1)
+        fourth=self.r.pending_jobs(ACTOR).result(5)[0]
+        self.assertEqual(self.bridge.dispatch_pending(),1)
+        payload=text_payload("fourth message reuses old unknown wire id")
+        self.expect(1867,f"MSG 3 A {len(payload)}\r\n".encode()+payload)
+        self.feed(1867,b"ACK 3\r\n")
+        wait_for(lambda:self.r.job_status(ACTOR,fourth.id).result(5).status=="sent")
+        self.assertEqual(self.r.job_status(ACTOR,first.id).result(5).status,"sent")
+        self.assertEqual(self.r.job_status(ACTOR,second.id).result(5).status,"unknown")
+        self.assertEqual(self.r.job_status(ACTOR,third.id).result(5).status,"sent")
+        deliveries=[e.delivery for e in self.events("sent")+self.events("unknown")]
+        self.assertEqual(len(deliveries),4)
+        self.assertEqual(len(set(deliveries)),4)
+        self.assertEqual(self.bridge.dispatch_pending(),0)
+        self.assertEqual(self.r.snapshot().connection,self.ref)
+
     def test_offline_invite_failure_waits_for_presence_without_resending(self):
         self.sb_first=1865
         self.sb_ports=iter((1868,1867))

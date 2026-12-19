@@ -23,8 +23,9 @@ class DirectTests(unittest.TestCase):
         self.sockets = {}
         self.connected = []
         self.auth = []
+        self.sb_ports=iter((1865,1866))
         self.auth_result = (200, ["Passport1.4da-status=success,from-PP='" + TOKEN + "'"])
-        for port in (1863, 1864, 1865):
+        for port in (1863, 1864, 1865, 1866):
             client, server = socket.socketpair()
             server.settimeout(1)
             self.sockets[port] = client, server
@@ -38,6 +39,8 @@ class DirectTests(unittest.TestCase):
             host, port = profile.destination(destination)
             self.assertEqual(host, IP)
             self.assertTrue(kwargs["allow_legacy_tcp"])
+            if port==1865:
+                port=next(self.sb_ports)
             self.connected.append(port)
             return WireConnection(self.sockets[port][0], timeout=1)
 
@@ -68,7 +71,8 @@ class DirectTests(unittest.TestCase):
         self.feed(1864, VER + CVR + f"USR 3 TWN S {CHALLENGE}\r\n".encode() +
                   f"USR 4 OK {ACCOUNT} 测试用户 1 0\r\n".encode())
 
-    def ready(self):
+    def ready(self, peer=PEER):
+        self.client.set_allowed_peers([peer])
         self.handshake()
         self.client.login("fake-password")
         self.assertEqual(self.connected, [1863, 1864])
@@ -77,14 +81,14 @@ class DirectTests(unittest.TestCase):
         for port in (1863, 1864):
             self.expect(port, b"VER 1 MSNP9 CVR0\r\nCVR 2 0x0409 win 10.0 i386 SkyskiMSN 0.1.0 SkyskiMSN "+ACCOUNT.encode()+b"\r\nUSR 3 TWN I "+ACCOUNT.encode()+b"\r\n")
         self.expect(1864, f"USR 4 TWN S {TOKEN}\r\nSYN 5 0\r\n".encode())
-        self.feed(1864, f"SYN 5 1 1 1\r\nGTC A\r\nBLP AL\r\nLSG 0 Other%20Contacts 0\r\nLST {PEER} 好友 3 0\r\nCHG 6 NLN 0\r\nILN 6 NLN {PEER} 好友 0\r\n".encode())
+        self.feed(1864, f"SYN 5 1 1 1\r\nGTC A\r\nBLP AL\r\nLSG 0 Other%20Contacts 0\r\nLST {peer} 好友 3 0\r\nCHG 6 NLN 0\r\nILN 6 NLN {peer} 好友 0\r\n".encode())
         events = []
         for _ in range(7):
             events.extend(self.client.poll())
         self.expect(1864, b"CHG 6 NLN 0\r\n")
         self.assertTrue(self.client.online)
         self.assertIn(("online",), events)
-        self.assertIn(("presence", PEER, "NLN"), events)
+        self.assertIn(("presence", peer, "NLN"), events)
 
     def outgoing(self):
         self.client.open_chat(PEER)
@@ -164,6 +168,150 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(self.client.set_allowed_peers([]), [("closed", PEER)])
         with self.assertRaises(PermissionError):
             self.client.send_text(PEER, "do not send")
+
+    def start_outgoing(self,peer=PEER):
+        self.client.open_chat(peer)
+        self.expect(1864,b"XFR 7 SB\r\n")
+        self.feed(1864,f"XFR 7 SB {IP}:1865 CKI fixture-out\r\n".encode())
+        self.client.poll()
+        self.expect(1865,f"USR 1 {ACCOUNT} fixture-out\r\n".encode())
+
+    def rng(self,peer=PEER,session="123"):
+        self.feed(1864,f"RNG {session} {IP}:1865 CKI fixture-in {peer} Nick\r\n".encode())
+
+    def answer(self,port,peer=PEER):
+        self.expect(port,f"ANS 1 {ACCOUNT} fixture-in 123\r\n".encode())
+        self.feed(port,f"IRO 1 1 1 {peer} Nick\r\nANS 1 OK\r\n".encode())
+        self.client.poll()
+        self.assertEqual(self.client.poll(),[("ready",peer)])
+
+    def invite(self,peer=PEER):
+        self.feed(1865,f"USR 1 OK {ACCOUNT} Bot\r\n".encode())
+        self.client.poll()
+        self.expect(1865,f"CAL 2 {peer}\r\n".encode())
+
+    def test_incoming_before_xfr_cancels_only_late_outgoing_redirect(self):
+        self.ready()
+        self.client.open_chat(PEER)
+        self.expect(1864,b"XFR 7 SB\r\n")
+        self.rng()
+        self.client.poll()
+        self.answer(1865)
+        self.assertEqual(self.client.chat_state(PEER),"ready")
+        self.feed(1864,f"XFR 7 SB {IP}:1865 CKI fixture-out\r\n".encode())
+        self.assertEqual(self.client.poll(),[("cancelled",)])
+        self.assertEqual(self.connected,[1863,1864,1865])
+        self.assertIsNone(self.client.dispatch.pending)
+        ident,_=self.client.send_text(PEER,"on accepted invitation")
+        self.assertEqual(ident,"2")
+        self.feed(1865,b"ACK 2\r\n")
+        self.assertEqual(self.client.poll(),[("sent",PEER,"2")])
+
+    def test_late_xfr_rejection_does_not_close_winning_incoming_chat(self):
+        self.ready()
+        self.client.open_chat(PEER)
+        self.expect(1864,b"XFR 7 SB\r\n")
+        self.rng()
+        self.client.poll()
+        self.answer(1865)
+        self.feed(1864,b"217 7\r\n")
+        self.assertEqual(self.client.poll(),[("cancelled",)])
+        self.assertEqual(self.client.chat_state(PEER),"ready")
+        self.assertIsNone(self.client._request_deadline)
+
+    def test_failed_incoming_does_not_cancel_pending_outgoing(self):
+        self.ready()
+        self.client.open_chat(PEER)
+        self.expect(1864,b"XFR 7 SB\r\n")
+        connect=self.client._connect
+        def fail(*a,**kw):
+            raise OSError("fixture switchboard unavailable")
+        self.client._connect=fail
+        self.rng()
+        self.assertEqual(self.client.poll(),[("unavailable",PEER)])
+        self.assertFalse(self.client.dispatch.pending_revoked)
+        self.client._connect=connect
+        self.feed(1864,f"XFR 7 SB {IP}:1865 CKI fixture-out\r\n".encode())
+        self.client.poll()
+        self.expect(1865,f"USR 1 {ACCOUNT} fixture-out\r\n".encode())
+
+    def test_incoming_before_cal_replaces_unjoined_socket(self):
+        self.ready()
+        self.start_outgoing()
+        # Buffer NS RNG first. The old SB is simultaneously readable but
+        # cannot consume a USR or send CAL after its socket is replaced.
+        self.feed(1864,f"NLN AWY {PEER} Nick 0\r\n".encode())
+        self.rng()
+        self.assertEqual(self.client.poll(),[("presence",PEER,"AWY")])
+        self.feed(1865,f"USR 1 OK {ACCOUNT} Bot\r\n".encode())
+        self.assertEqual(self.client.poll(),[("closed",PEER)])
+        self.assertEqual(self.sockets[1865][0].fileno(),-1)
+        self.answer(1866)
+        self.assertEqual(self.connected,[1863,1864,1865,1866])
+
+    def test_incoming_for_different_peer_does_not_cancel_pending_xfr(self):
+        self.ready()
+        other="other@example.invalid"
+        self.client.change_contact("add",other)
+        self.expect(1864,f"ADD 7 FL {other} other%40example.invalid\r\n".encode())
+        self.feed(1864,f"ADD 7 FL 2 {other} Other\r\n".encode())
+        self.client.poll()
+        self.expect(1864,f"ADD 8 AL {other} Other\r\n".encode())
+        self.feed(1864,f"ADD 8 AL 3 {other} Other\r\n".encode())
+        self.client.poll()
+        self.client.set_allowed_peers([PEER,other])
+        self.client.open_chat(PEER)
+        self.expect(1864,b"XFR 9 SB\r\n")
+        self.rng(other)
+        self.client.poll()
+        self.answer(1865,other)
+        self.assertFalse(self.client.dispatch.pending_revoked)
+        self.feed(1864,f"XFR 9 SB {IP}:1865 CKI fixture-out\r\n".encode())
+        self.client.poll()
+        self.expect(1866,f"USR 1 {ACCOUNT} fixture-out\r\n".encode())
+        self.assertEqual(self.client.chat_state(PEER),"opening")
+        self.assertEqual(self.client.chat_state(other),"ready")
+
+    def test_crossed_cal_lower_account_keeps_outgoing_session(self):
+        self.ready()
+        self.start_outgoing()
+        self.invite()
+        self.rng()
+        self.assertEqual(self.client.poll(),[])
+        self.assertEqual(self.connected,[1863,1864,1865])
+        self.feed(1865,f"CAL 2 RINGING 123\r\nJOI {PEER} Nick\r\n".encode())
+        self.client.poll()
+        self.assertEqual(self.client.poll(),[("ready",PEER)])
+        self.assertTrue(self.client.can_send(PEER))
+
+    def test_crossed_cal_higher_account_yields_to_incoming(self):
+        peer="aaa@example.invalid"
+        self.ready(peer)
+        self.start_outgoing(peer)
+        self.invite(peer)
+        self.feed(1865,b"CAL 2 RINGING 555\r\n")
+        self.client.poll()
+        self.rng(peer)
+        self.assertEqual(self.client.poll(),[("closed",peer)])
+        self.assertEqual(self.sockets[1865][0].fileno(),-1)
+        self.answer(1866,peer)
+        self.assertTrue(self.client.can_send(peer))
+        self.assertEqual(self.connected,[1863,1864,1865,1866])
+
+    def test_duplicate_invitation_never_replaces_ready_chat_with_pending_ack(self):
+        self.ready()
+        self.outgoing()
+        ident,_=self.client.send_text(PEER,"awaiting acknowledgement")
+        self.rng(session="456")
+        self.assertEqual(self.client.poll(),[])
+        self.assertEqual(self.connected,[1863,1864,1865])
+        self.assertEqual(self.client.chat_state(PEER),"busy")
+        self.feed(1865,f"ACK {ident}\r\n".encode())
+        self.assertEqual(self.client.poll(),[("sent",PEER,ident)])
+        self.rng(session="457")
+        self.assertEqual(self.client.poll(),[])
+        self.assertEqual(self.client.chat_state(PEER),"ready")
+        self.assertEqual(self.connected,[1863,1864,1865])
 
     def test_revocation_and_regrant_do_not_resurrect_pending_invite(self):
         self.ready()

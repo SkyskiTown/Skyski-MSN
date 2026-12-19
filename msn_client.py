@@ -277,6 +277,19 @@ class MsnClient:
             return []  # No ordinary chat/ready/closed events for proof sockets.
         return [(event[0], peer, *event[1:]) for event in raw]
 
+    def _yield_opening_chat(self, peer, chat):
+        """Resolve crossed private invitations without replacing a live chat.
+
+        Before CAL, the peer's invitation is already further along. Once
+        both parties have potentially sent CAL, choose the same initiator
+        by normalized address. This is a local tie-break, not a wire change.
+        """
+        if chat.binding_offer is not None or chat.session.ready or chat.session.pending:
+            return False
+        state=chat.session.state
+        return (state in ("auth","authenticated") or
+                (state in ("inviting","ringing") and self.account>peer))
+
     def _notification(self, frame):
         events = []
         for event in self.dispatch.handle(frame):
@@ -299,7 +312,17 @@ class MsnClient:
                 if kind == "outgoing":
                     self._request_deadline = None
                 peer = invitation.peer
-                if peer in self.sessions or len(self.sessions) >= 16 or not self._accept_binding_invitation(invitation):
+                existing=self.sessions.get(peer)
+                if existing is not None:
+                    if kind!="incoming" or not self._yield_opening_chat(peer,existing):
+                        if kind=="outgoing":
+                            events.append(("cancelled",))
+                        continue
+                    # The losing outgoing socket has not joined or sent a
+                    # message. Remove it before the replacement (including
+                    # when at capacity); poll ignores its old ready entries.
+                    events.extend(self._drop(peer))
+                if len(self.sessions) >= 16 or not self._accept_binding_invitation(invitation):
                     if kind == "outgoing":
                         events.append(("unavailable", peer))
                     continue
@@ -311,6 +334,11 @@ class MsnClient:
                     conn.send(session.start(invitation.ticket, invitation.session_id))
                     self.sessions[peer] = _Chat(conn, session, time.monotonic() + (15 if invitation.binding_offer else 30),
                                                 invitation.binding_offer)
+                    if kind=="incoming":
+                        # An XFR still on the NS wire cannot replace this
+                        # accepted invitation. Keep its transaction until
+                        # correlated response, but never open its socket.
+                        self.dispatch.invalidate_peer(peer)
                 except (OSError, ProtocolError):
                     if conn is not None:
                         conn.close()

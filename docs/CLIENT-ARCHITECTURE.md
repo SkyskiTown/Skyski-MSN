@@ -59,6 +59,7 @@ assert manager.active is None
 - 显式 `connect("crosstalk", password=..., allow_legacy_tcp=True)`，或在主动断开当前连接后显式 `connect("selfhost", password=..., allow_legacy_tcp=True)`。不同服务应使用不同账户凭据；管理器不保存密码、不重试、不自动迁移。
 - `connect` 只完成认证并发起联系人同步，返回 `ConnectionRef`。调用 `poll(ref)` 直到 `online`，再开聊天。定期 poll（至少每秒一次）。任何曾经的连接引用在断开后均不可用，即使账号相同、服务重新连接。
 - `open_chat(ref, peer)` 仅对在线、服务器联系人及本地允许对象发起；等待 `ready` 事件后 `send_text(ref, peer, content)`，返回唯一的 `DeliveryRef` 和即时事件。
+- 同一获准好友的双向邀请可能交叉。对端 RNG 在本地 XFR 返回或 CAL 发出前到达时，优先接受已到达的普通邀请；若已有 CAL 在途，使用双方规范化账号的字典序（较小账号发起，较大账号接受）处理尚未加入的出站会话。已经建立的聊天、等待 ACK 的聊天、验证专用聊天及正在接受的其他邀请不被重复 RNG 替换。接受新邀请后，仍须匹配并消费旧 XFR 响应，但不连接其旧票据；不同好友的请求互不取消。该策略仅确定本客户端行为，不能保证其他 MSN 客户端采用相同策略。
 - 后续 poll 产生 `sent`（服务器 ACK、不是已读）、`unknown`（发送可能成功但未确认）、`message`（联系人、昵称、文本）等事件。每个事件携带连接引用；发送结果携带唯一应用级投递标识，旧聊天的数字事务号不能被当作全局唯一 ID。
 - 本地允许名单通过 `set_allowed_peers(ref, peers)` 修改，撤销会关闭对应会话、拒绝原先尚未完成的邀请；重新添加联系人不会复活已撤销请求。名单在当前管理器生命周期内保持，不跨服务传播，未做磁盘持久化。
 - `disconnect(ref)` 返回未确认消息及关闭事件，清除当前连接。通知连接异常会关闭客户端并抛出，`manager.last_events` 保存关闭前的事件与不确定投递。调用者必须在下一次连接前处理这些事件，不得自动重投。
