@@ -1,0 +1,34 @@
+name: CrossTalk dedicated private message acceptance
+on:
+  push:
+    branches: [develop]
+    paths:
+      - 'tools/crosstalk-private.request'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: crosstalk-dedicated-login-check
+  cancel-in-progress: false
+jobs:
+  live-private-check:
+    if: github.repository == 'SkyskiTown/Skyski-MSN'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check dedicated CrossTalk accounts and private messages
+        env:
+          SKYSKI_CROSSTALK_ACCOUNT: ${{ secrets.SKYSKI_CROSSTALK_ACCOUNT }}
+          SKYSKI_CROSSTALK_PASSWORD: ${{ secrets.SKYSKI_CROSSTALK_PASSWORD }}
+          SKYSKI_CROSSTALK_TEST_ACCOUNT: ${{ secrets.SKYSKI_CROSSTALK_TEST_ACCOUNT }}
+          SKYSKI_CROSSTALK_TEST_PASSWORD: ${{ secrets.SKYSKI_CROSSTALK_TEST_PASSWORD }}
+          SKYSKI_CROSSTALK_TEST_ACCOUNT_2: ${{ secrets.SKYSKI_CROSSTALK_TEST_ACCOUNT_2 }}
+          SKYSKI_CROSSTALK_TEST_PASSWORD_2: ${{ secrets.SKYSKI_CROSSTALK_TEST_PASSWORD_2 }}
+          PYTHONUTF8: '1'
+        run: python -m tools.check_crosstalk_private
