@@ -145,3 +145,18 @@ class ContactTests(unittest.TestCase):
             driver.process_contact_action()
         self.assertEqual(self.r.contact_actions()[0]["state"],"unknown")
         self.assertFalse(self.r.can_relay_contact(PEER))
+
+
+    def test_216_partial_add_resumes_only_after_exact_step_confirmed(self):
+        ident=self.r.queue_contact_action(PEER,"add")
+        self.r.claim_contact_action()
+        self.r.finish_contact_action(ident,"unknown","server_216_add_fl")
+        self.r.replace_roster([(PEER,"Peer",True,False,9)])
+        self.r.reconcile_contact_actions()
+        job=self.r.claim_contact_action()
+        self.assertEqual(job["id"],ident)
+        self.assertEqual(job["recovery_attempts"],1)
+        self.assertFalse(self.r.can_relay_contact(PEER))
+        self.roster(11)
+        self.r.finish_contact_action(ident,"succeeded")
+        self.assertTrue(self.r.can_relay_contact(PEER))

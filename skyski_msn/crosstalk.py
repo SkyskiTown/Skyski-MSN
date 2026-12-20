@@ -535,14 +535,17 @@ class CrossTalkDriver:
         if not self.ns.ready or peer==self.ns.account:
             self.router.finish_contact_action(ident,"rejected","invalid_contact_target")
             return True
+        last_step=None
         def flags():
             row=self.ns.contacts.get(peer)
             return row.flags if row else 0
         def change(operation,name):
+            nonlocal last_step
             bit=LIST_BITS[name]
             if (operation=="ADD")==bool(flags()&bit):
                 return
             group=0 if operation=="ADD" and name=="FL" and 0 in self.ns.groups else None
+            last_step=operation.lower()+"_"+name.lower()
             self.ns.modify_list(operation,name,peer,group=group)
         try:
             if op=="add":
@@ -569,7 +572,7 @@ class CrossTalkDriver:
             if exc.code=="216":
                 # Real service has returned 216 after persisting mutations.
                 # Reconnect, reconcile from complete roster, do not resend.
-                self.router.finish_contact_action(ident,"unknown","server_216")
+                self.router.finish_contact_action(ident,"unknown","server_216_"+last_step if last_step else "server_216")
                 raise WireError("contact_mutation_requires_sync") from None
             self.router.finish_contact_action(ident,"rejected","server_"+exc.code)
         except (WireError,RuleError):

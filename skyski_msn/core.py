@@ -145,7 +145,7 @@ class Router:
               operation TEXT NOT NULL CHECK(operation IN ('add','delete','block','unblock')),
               source TEXT NOT NULL CHECK(source IN ('admin','verified')),
               state TEXT NOT NULL CHECK(state IN ('pending','working','unknown','succeeded','rejected','review')),
-              created INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '');
+              created INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '', recovery_attempts INTEGER NOT NULL DEFAULT 0);
             CREATE UNIQUE INDEX IF NOT EXISTS one_contact_action
               ON contact_actions(peer) WHERE state IN ('pending','working','unknown');
             CREATE TABLE IF NOT EXISTS memberships(
@@ -193,6 +193,8 @@ class Router:
             with self.tx() as db:
                 if "retry_at" not in {col["name"] for col in db.execute("PRAGMA table_info(outbox)")}:
                     db.execute("ALTER TABLE outbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0")
+                if "recovery_attempts" not in {col["name"] for col in db.execute("PRAGMA table_info(contact_actions)")} :
+                    db.execute("ALTER TABLE contact_actions ADD COLUMN recovery_attempts INTEGER NOT NULL DEFAULT 0")
                 db.execute("PRAGMA user_version=3")
                 db.execute("UPDATE contact_actions SET state='unknown',reason='interrupted' WHERE state='working'")
                 db.execute("UPDATE contact_meta SET server_online=0")
@@ -417,9 +419,19 @@ class Router:
     def reconcile_contact_actions(self):
         """Only after a complete authenticated roster; never replay unknown writes."""
         with self.tx() as db:
-            for row in db.execute("SELECT id,peer,operation FROM contact_actions WHERE state='unknown'").fetchall():
+            for row in db.execute("SELECT * FROM contact_actions WHERE state='unknown'").fetchall():
                 meta=db.execute("SELECT flags FROM contact_meta WHERE address=?",(row["peer"],)).fetchone()
                 ok=meta and self._action_matches(row["operation"],meta["flags"])
+                # A correlated 216 can mean the requested list mutation was
+                # persisted. After a full server snapshot, continue only if
+                # that exact step is now proven applied; never resend it.
+                match=re.fullmatch(r"server_216_(add|rem)_(fl|al|bl)",row["reason"])
+                bits={"fl":1,"al":2,"bl":4}
+                if not ok and meta and match and row["recovery_attempts"]==0:
+                    applied=bool(meta["flags"]&bits[match[2]])==(match[1]=="add")
+                    if applied:
+                        db.execute("UPDATE contact_actions SET state='pending',reason='verified_partial_resume',recovery_attempts=1 WHERE id=?",(row["id"],))
+                        continue
                 self._finish_contact_action(db,row["id"],"succeeded" if ok else "review",
                                             "" if ok else "roster_mismatch_after_reconnect")
 

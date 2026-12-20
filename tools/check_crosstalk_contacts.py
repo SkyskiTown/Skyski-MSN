@@ -91,13 +91,19 @@ def run():
                     require(latest(robot,ident)["state"]=="pending","action_initial_state_incorrect")
                     if operation in ("delete","block"):
                         require(not robot.router.can_relay_contact(peer),"local_restriction_not_immediate")
-                    try:
-                        require(robot.process_contact_action(),"admin_action_not_claimed")
-                    except WireError as exc:
-                        if str(exc)!="contact_mutation_requires_sync":
-                            raise
-                        relogin()
-                    require(latest(robot,ident)["state"]=="succeeded","server_contact_action_not_confirmed")
+                    for _ in range(2):
+                        try:
+                            require(robot.process_contact_action(),"admin_action_not_claimed")
+                        except WireError as exc:
+                            if str(exc)!="contact_mutation_requires_sync":
+                                raise
+                            relogin()
+                        if latest(robot,ident)["state"]!="pending":
+                            break
+                    actual=latest(robot,ident)
+                    if actual["state"]!="succeeded":
+                        print(f"Contact action {operation}: {actual['state']} / {actual['reason']} / flags={persisted(robot,peer)}",flush=True)
+                    require(actual["state"]=="succeeded","server_contact_action_not_confirmed")
                     # Check real durable server snapshot independently of ACK.
                     relogin()
                     flags=persisted(robot,peer)
@@ -155,12 +161,15 @@ def run():
                          lambda:any(j["peer"]==target and j["source"]=="verified" and
                                     j["state"]=="pending" for j in robot.router.contact_actions()))
                 ident=next(j["id"] for j in robot.router.contact_actions() if j["peer"]==target and j["source"]=="verified")
-                try:
-                    require(robot.process_contact_action(),"verified_action_not_claimed")
-                except WireError as exc:
-                    if str(exc)!="contact_mutation_requires_sync":
-                        raise
-                    relogin()
+                for _ in range(2):
+                    try:
+                        require(robot.process_contact_action(),"verified_action_not_claimed")
+                    except WireError as exc:
+                        if str(exc)!="contact_mutation_requires_sync":
+                            raise
+                        relogin()
+                    if latest(robot,ident)["state"]!="pending":
+                        break
                 require(latest(robot,ident)["state"]=="succeeded","verified_auto_add_not_confirmed")
                 relogin()
                 require(robot.router.can_relay_contact(target) and persisted(robot,target)&3==3,
