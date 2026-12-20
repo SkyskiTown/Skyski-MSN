@@ -8,7 +8,7 @@ from unittest.mock import patch, MagicMock
 from pathlib import Path
 
 from skyski_msn.core import Router
-from skyski_msn.crosstalk import EndpointPolicy,Notification,CrossTalkDriver
+from skyski_msn.crosstalk import EndpointPolicy,EndpointRejected,Notification,CrossTalkDriver
 from skyski_msn.msnp import Wire,WireError,decode_text,encode_text
 from skyski_msn.passport import Passport
 from skyski_msn.telegram import TelegramBot,GroupAdapter
@@ -312,6 +312,18 @@ class TestCrossTalk(unittest.TestCase):
         with self.assertRaises(WireError):
             driver.login("PASSWORD_FIXTURE")
         self.assertEqual(self.router.contacts()[0]["room"],"main")
+
+    def test_rejected_redirect_reports_only_public_service_metadata(self):
+        policy=EndpointPolicy(resolve=lambda *_:[(None,None,None,None,(IP,1863))],
+                              connect=lambda *_args,**_kwargs:self.fail("must never connect"))
+        policy.initialize()
+        with self.assertRaises(EndpointRejected) as caught:
+            policy.open("ms.msgrsvcs.ctsrv.xyz:1864")
+        self.assertEqual(caught.exception.public_host,"ms.msgrsvcs.ctsrv.xyz")
+        self.assertEqual(caught.exception.public_port,"1864")
+        with self.assertRaises(EndpointRejected) as caught:
+            policy.open("person@example.invalid:12345")
+        self.assertEqual(caught.exception.public_host,"(unrecognized hostname)")
 
     def test_legacy_redirect_not_trusted_by_default(self):
         policy=EndpointPolicy(resolve=lambda *_:[(None,None,None,None,(IP,1863))],

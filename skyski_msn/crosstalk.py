@@ -25,6 +25,20 @@ MAX_CONTACTS=5000
 MAX_SESSIONS=64
 
 
+class EndpointRejected(WireError):
+    """Safe public service redirect metadata, never a ticket or user identity."""
+    def __init__(self,reason,host,port):
+        super().__init__(reason)
+        host=host.lower()
+        try:
+            ip=ipaddress.IPv4Address(host)
+            self.public_host=str(ip) if ip.is_global else "(non-public IPv4)"
+        except ValueError:
+            self.public_host=host if (len(host)<=253 and re.fullmatch(r"[a-z0-9.-]+",host)
+                and host.endswith((".ctsrv.xyz",".ugnet.xyz",".ctsrv.gay",".ugnet.gay"))) else "(unrecognized hostname)"
+        self.public_port=port if re.fullmatch(r"[0-9]{1,5}",port) and 1<=int(port)<=65535 else "(invalid port)"
+
+
 class EndpointPolicy:
     """Pin plaintext legacy connections to the verified service IP set.
 
@@ -63,16 +77,16 @@ class EndpointPolicy:
             raise WireError("untrusted_legacy_endpoint")
         host,port=endpoint.rsplit(":",1)
         if port!="1863":
-            raise WireError("untrusted_legacy_port")
+            raise EndpointRejected("untrusted_legacy_port",host,port)
         if host.lower()==self.host:
             ip=sorted(self.ips)[0]
         else:
             try:
                 ip=str(ipaddress.IPv4Address(host))
             except ValueError:
-                raise WireError("untrusted_legacy_endpoint") from None
+                raise EndpointRejected("untrusted_legacy_endpoint",host,port) from None
             if ip not in self.ips|self.extra:
-                raise WireError("untrusted_legacy_ip")
+                raise EndpointRejected("untrusted_legacy_ip",host,port)
         try:
             return Wire(self.connect((ip,1863),timeout=5))
         except OSError:

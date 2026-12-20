@@ -7,7 +7,7 @@ from .core import Router,RuleError,address
 from .msnp import dispatch_preflight,WireError
 from .telegram import TelegramBot,TelegramFailure
 from .web import AdminServer
-from .crosstalk import EndpointPolicy,Notification,CrossTalkDriver
+from .crosstalk import EndpointPolicy,EndpointRejected,Notification,CrossTalkDriver
 from .passport import Passport
 from .runtime import Runtime
 
@@ -95,6 +95,8 @@ def main(argv=None):
         # Do not emit arbitrary socket/credential/config error body.
         reason=exc.reason if isinstance(exc,TelegramFailure) else str(exc) if isinstance(exc,(RuleError,WireError)) else "local_configuration_invalid"
         print("Failed:",reason,file=sys.stderr)
+        if isinstance(exc,EndpointRejected):
+            print("Rejected service redirect:",exc.public_host,exc.public_port,file=sys.stderr)
         return 1
     except OSError:
         print("Failed: local_io_error",file=sys.stderr)
