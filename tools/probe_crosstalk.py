@@ -1,0 +1,104 @@
+"""Public, credential-free MSNP9 and Passport connectivity probe.
+
+No account names, passwords, tokens, contact data or message contents are
+requested or printed. Exit 0 only if at least one complete profile passes.
+"""
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import socket
+import ssl
+import sys
+
+from skyski_msn.crosstalk import EndpointPolicy
+from skyski_msn.msnp import WireError
+from skyski_msn.passport import PROFILES, Passport, fields
+
+
+def probe_dispatch(profile):
+    policy = EndpointPolicy(profile)
+    try:
+        endpoint = policy.initialize()
+    except WireError as exc:
+        print("  Dispatch DNS: FAIL (" + str(exc) + ")", flush=True)
+        return False
+    print("  Dispatch DNS: PASS (public IPv4)", flush=True)
+    try:
+        wire = policy.open(endpoint)
+    except WireError as exc:
+        print("  Dispatch TCP/1863: FAIL (" + str(exc) + ")", flush=True)
+        return False
+    print("  Dispatch TCP/1863: PASS", flush=True)
+    try:
+        wire.send("VER", 1, "MSNP9", "CVR0")
+        reply = wire.read(timeout=8)
+        if reply.command != "VER" or reply.args[:1] != ("1",) or "MSNP9" not in reply.args[1:]:
+            print("  MSNP9 version negotiation: FAIL (unexpected response)", flush=True)
+            return False
+        print("  MSNP9 version negotiation: PASS", flush=True)
+        return True
+    except WireError as exc:
+        print("  MSNP9 version negotiation: FAIL (" + str(exc) + ")", flush=True)
+        return False
+    finally:
+        wire.close()
+
+
+def probe_passport(profile):
+    hostname = PROFILES[profile][1]
+    try:
+        rows = socket.getaddrinfo(hostname, 443, socket.AF_INET, socket.SOCK_STREAM)
+        ips = {ipaddress.IPv4Address(x[4][0]) for x in rows}
+        if not ips or any(not ip.is_global for ip in ips):
+            raise ValueError("untrusted DNS")
+    except (OSError, ValueError):
+        print("  Passport DNS: FAIL (no verified public IPv4)", flush=True)
+        return False
+    print("  Passport DNS: PASS (public IPv4)", flush=True)
+    conn = http.client.HTTPSConnection(hostname, 443, timeout=8, context=ssl.create_default_context())
+    try:
+        conn.connect()
+        print("  Passport TCP/443 + certificate-validated TLS: PASS", flush=True)
+        # Same discovery path as the production Passport implementation.
+        # This request intentionally has no Authorization header.
+        conn.request("GET", "/rdr/pprdr.asp", headers={"Connection": "close", "User-Agent": "Skyski-MSN-connectivity"})
+        response = conn.getresponse()
+        print("  Passport Nexus HTTP status:", response.status, flush=True)
+        values = [val for key, val in response.getheaders() if key.lower() == "passporturls"]
+        if response.status != 200 or len(values) != 1:
+            print("  Passport Nexus discovery: FAIL (missing successful discovery header)", flush=True)
+            return False
+        try:
+            endpoint = fields(values[0]).get("dalogin")
+            Passport(profile)._safe_url(endpoint)
+        except WireError as exc:
+            print("  Passport Nexus discovery: FAIL (" + str(exc) + ")", flush=True)
+            return False
+        print("  Passport Nexus discovery: PASS (approved HTTPS login URL)", flush=True)
+        return True
+    except ssl.SSLError:
+        print("  Passport TLS: FAIL (certificate or TLS handshake)", flush=True)
+        return False
+    except (OSError, http.client.HTTPException):
+        print("  Passport connection/request: FAIL", flush=True)
+        return False
+    finally:
+        conn.close()
+
+
+def main():
+    passed = []
+    for profile, (dispatch, passport) in PROFILES.items():
+        print(f"Profile {profile}: {dispatch} / {passport}", flush=True)
+        dispatch_ok = probe_dispatch(profile)
+        passport_ok = probe_passport(profile)
+        if dispatch_ok and passport_ok:
+            passed.append(profile)
+    print("Usable credential-free profiles:", ", ".join(passed) if passed else "NONE", flush=True)
+    print("No account login, roster synchronization or message exchange tested.", flush=True)
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

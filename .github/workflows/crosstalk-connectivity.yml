@@ -1,0 +1,22 @@
+name: CrossTalk Windows connectivity
+on:
+  push:
+    branches: [develop]
+    paths:
+      - '.github/workflows/crosstalk-connectivity.yml'
+      - 'tools/probe_crosstalk.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  crosstalk-preflight:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test public DNS, MSNP9 and Passport TLS without credentials
+        shell: pwsh
+        run: python -m tools.probe_crosstalk
