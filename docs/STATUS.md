@@ -1,13 +1,13 @@
 # 开发状态 / Development status
 
-本次为从零重写的第二批增量，不是最终验收。
+本项目为从零重写的开发版本。真实 CrossTalk 登录已完成阶段验收；消息互联仍待实机验证。
 
 ## 已实现、可离线测试
 - SQLite 事务房间路由、联系人参与状态、公开/加码/隐藏房间、单房间、群间隔离。
 - 群聊/私聊存储、参与区间历史授权、管理端私聊回复入队。
 - 持久待发队列、自有事件去重、离线补发限额、房间暂停/退出取消待发；确定未发送的请求按目标延迟重试，其他目标不阻塞，同目标保序；重启时把不确定发送标记 unknown。保留 v1 数据库迁移到 v2 的历史和队列。
 - Telegram Bot API HTTPS 群聊适配器，预检查和发送前群组类型验证，过滤私聊、频道、话题、自身和未配置机器人；真实 API 明确 429 响应重新排队。
-- CrossTalk MSNP9/TWN 直接会话：Passport HTTPS、受限服务器重定向、通知服务器登录、完整联系人快照、在线状态变化、CHL/QRY、PNG/QNG；实际服务器语法仍待验证。
+- CrossTalk MSNP9/TWN 直接会话：Passport HTTPS、受限服务器重定向、通知服务器登录、完整联系人快照、在线状态变化、CHL/QRY、PNG/QNG；真实登录及空联系人快照已验证；其他实际服务器行为仍待验证。
 - 私聊调配：RNG/ANS、XFR/USR/CAL、一对一参与者限制、文本 MIME、ACK/NAK；联系人列表变更 ADD/REM 协议操作；当前不自动信任 reverse-only 联系人。
 - 双端身份证明基础逻辑与名称优先级；实际绑定指令尚未启用。
 - 本机密钥管理界面（四类导航，中英、三主题），基本管理 API；实验性双 worker 运行监督器、实际连接状态、退避、认证拒绝停止重试。未配置真实账号时保持离线。
@@ -19,8 +19,12 @@
 
 第三批：GitHub Actions Windows 实际网络检查，.xyz Dispatch DNS、TCP/1863、MSNP9 VER、Passport DNS、证书校验 TLS、Nexus HTTP 200 均通过。实际 Nexus 返回 ctas.login.ugnet.xyz 已加入精确 HTTPS 允许列表，45 项本地测试通过。对该登录地址发送无 Authorization 的 HTTPS 请求时收到 HTTP 500，证明线路可达但不能证明认证成功；无凭据工作流如实失败。另一个 .gay 配置的 DNS 未解析。本次没有使用实际账户密码或发送消息。专用账号测试工作流已准备，配置两项临时 GitHub Actions Secrets 后需要显式触发，正常开发提交不会触发登录。
 
+第四批：2026-12-20 使用专用机器人账号的 GitHub Actions Windows **真实登录测试成功**，实际返回 `CrossTalk login and roster synchronization completed; contacts: 0`，未发送或转发任何消息。已根据真实服务修正通知端口 1864、Passport 登录目标和认证头兼容性。联系人为 0，因此不能把空列表同步通过视为非空名单、在线状态更新或真实私聊收发已验收。49 项本地测试及同提交的五个跨平台/Docker CI 任务均通过。
+- 登录验收：[GitHub Actions #50586625291](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50586625291)
+- 跨平台验收：[GitHub Actions #50586625266](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50586625266)
+
 ## 尚未完成 / Not accepted
-- **真实 CrossTalk 生产服务认证、联系人及真实 Telegram 群组双向联机验收。** 当前实现依据历史协议和服务指南，实际返回格式、登录别名、后台地址等仍可能需校正。
+- **真实非空 CrossTalk 名单、联系人状态、真实私聊收发和 Telegram 群组双向联机验收。** 当前实际专用账号的登录和空名单同步通过，不能将其扩展为整条消息链路验收。
 - 联系人增删、屏蔽、解除屏蔽的 Web 操作流程和身份验证自动添加；底层已实现名单变更协议而未开放 Web 调度。MSN 协议不提供稳定的全局消息 ID；重连跨会话的重复消息不保证识别。
 - 运行监督器的真实网络故障、异常恢复、发送限速与防回环的实机验收；待发容量为 10,000 条，达到上限时记录故障，不宣称已送达。
 - 现有 TGBridge API/配置兼容、MC 端身份验证、跨端绑定、Console SSO/二步验证/停用联动；Web 历史分页/搜索等完整交互。

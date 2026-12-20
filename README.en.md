@@ -2,11 +2,11 @@
 
 [简体中文](README.md) | [Requirements](docs/REQUIREMENTS.md) | [Development status](docs/STATUS.md)
 
-**Experimental development version — not production-ready.** The clean rewrite includes a direct CrossTalk MSNP9/TWN driver, roster synchronization, private Switchboard management, Telegram group adapter, durable router and supervised runtime. Local protocol/socket and simulated API tests are not live CrossTalk or Telegram validation.
+**Experimental development version — not production-ready.** The clean rewrite includes a direct CrossTalk MSNP9/TWN driver, roster synchronization, private Switchboard management, Telegram group adapter, durable router and supervised runtime. Real CrossTalk login and an empty roster synchronization passed on Windows GitHub Actions on 2026-12-20. Nonempty live roster, private messages and real Telegram group relay remain unverified. Local protocol/socket and simulated API tests are not evidence of live message delivery.
 
 ## Next steps
 
-1. Verify real CrossTalk authentication, roster and bidirectional relay using a dedicated test account and groups.
+1. Real CrossTalk login and empty roster passed; verify a nonempty roster, private messages and bidirectional relay using dedicated test contacts and groups.
 2. Finish Web contact add/remove/block/unblock and verified automatic additions.
 3. Verify existing TGBridge integration, end-user identity binding, and Console SSO/MFA.
 4. Independently accept resilience, Windows installation and Linux deployment.
@@ -45,7 +45,7 @@ For Linux Docker, provide the same private environment variable and run `docker 
 
 Read-only probes: `python -m skyski_msn preflight-crosstalk` and `python -m skyski_msn preflight-telegram --bot-id YOUR_BOT_ID --group-id YOUR_NEGATIVE_GROUP_ID` (provide your real IDs and the token via `SKYSKI_TELEGRAM_TOKEN`). The first negotiates a protocol version, not login; the second reads bot/group configuration without consuming updates or sending messages. Neither is an end-to-end test.
 
-## Experimental live run (unverified against production)
+## Experimental live run (login verified; message relay unverified)
 
 Use only dedicated test accounts/groups. The official CrossTalk homepage has published an account security incident and password-reset notice; review the service status before logging in. Legacy notification/switchboard transport is plaintext; only Passport password exchange uses verified HTTPS. Never reuse a personal password or publish credentials.
 
