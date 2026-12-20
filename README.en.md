@@ -2,12 +2,12 @@
 
 [简体中文](README.md) | [Requirements](docs/REQUIREMENTS.md) | [Development status](docs/STATUS.md)
 
-**Experimental development version — not production-ready.** The clean rewrite includes a direct CrossTalk MSNP9/TWN driver, roster synchronization, private Switchboard management, Telegram group adapter, durable router and supervised runtime. Three dedicated CrossTalk accounts passed real login, mutual contact setup, persistent nonempty roster, online presence, bidirectional private text, /rooms, /join, /switch, /leave controls, same-room MSN fanout without sender echo, and cross-room isolation on Windows GitHub Actions on 2026-12-20. Bidirectional relay involving two real private non-topic Telegram test groups and two MSN contacts, including cross-room isolation, also passed. Sustained production operation remains unverified. Local protocol/socket and simulated API tests are not evidence of live message delivery.
+**Experimental development version — not production-ready.** The clean rewrite includes a direct CrossTalk MSNP9/TWN driver, roster synchronization, private Switchboard management, Telegram group adapter, durable router and supervised runtime. Three dedicated CrossTalk accounts passed real login, mutual contact setup, persistent nonempty roster, online presence, bidirectional private text, /rooms, /join, /switch, /leave controls, same-room MSN fanout without sender echo, and cross-room isolation on Windows GitHub Actions on 2026-12-20. Bidirectional relay involving two real private non-topic Telegram test groups and two MSN contacts, including cross-room isolation, also passed. Live contact add/remove/block/unblock and verified reverse-applicant automatic addition also passed. Sustained production operation remains unverified. Local protocol/socket and simulated API tests are not evidence of live message delivery.
 
 ## Next steps
 
 1. Live three-account CrossTalk login, roster, bidirectional private messages, room fanout and isolation passed; live bidirectional relay using a dedicated Telegram test group passed; real CrossTalk offline catch-up, restart persistence, and supervised reconnect after a real socket interruption also passed; two live Telegram groups and their isolation passed; verify sustained two-worker operation and remaining administration and integration requirements.
-2. Finish Web contact add/remove/block/unblock and verified automatic additions.
+2. Contact add/remove/block/unblock via the Web API and verified automatic addition passed live checks; browser interaction and sustained runtime remain to be accepted.
 3. Verify existing TGBridge integration, end-user identity binding, and Console SSO/MFA.
 4. Independently accept resilience, Windows installation and Linux deployment.
 
@@ -45,7 +45,7 @@ For Linux Docker, provide the same private environment variable and run `docker 
 
 Read-only probes: `python -m skyski_msn preflight-crosstalk` and `python -m skyski_msn preflight-telegram --bot-id YOUR_BOT_ID --group-id YOUR_NEGATIVE_GROUP_ID` (provide your real IDs and the token via `SKYSKI_TELEGRAM_TOKEN`). The first negotiates a protocol version, not login; the second reads bot/group configuration without consuming updates or sending messages. Neither is an end-to-end test.
 
-## Experimental live run (login verified; message relay unverified)
+## Experimental live run (real CrossTalk and two test groups verified)
 
 Use only dedicated test accounts/groups. The official CrossTalk homepage has published an account security incident and password-reset notice; review the service status before logging in. Legacy notification/switchboard transport is plaintext; only Passport password exchange uses verified HTTPS. Never reuse a personal password or publish credentials.
 
@@ -57,6 +57,10 @@ python -m skyski_msn run --bot-id YOUR_BOT_ID --acknowledge-legacy-plaintext
 ```
 
 The login check actually signs in and sets presence but sends no chat. The live run validates all enabled Telegram group destinations before logging into CrossTalk; a new enabled group requires restart and preflight. The default CrossTalk profile is the official main guide's .xyz endpoint; the official lightweight guide's .gay profile is an explicit option. Any additional legacy backend IP must be independently verified and explicitly approved with `--approved-server-ip`. Untrusted Passport redirects and TLS verification failures are never bypassed.
+
+### Contact management
+
+In live mode, the local administration UI supports viewing contacts and presence, adding, removing, blocking and unblocking. Completion requires confirmation against a full server roster. After adding the robot, a reverse-only applicant can send `/verify` in a private conversation, then return the short-lived random verification code in that same conversation. Normal private messaging and room access become available only after account control and persisted roster changes are confirmed. Administrator-deleted or blocked contacts cannot bypass restrictions using this flow. No account password is requested; this is not Telegram or Minecraft identity binding.
 
 See [protocol design and verification limits](docs/PROTOCOL.md).
 

@@ -2,12 +2,12 @@
 
 [English](README.en.md) | [需求与验收标准](docs/REQUIREMENTS.md) | [开发状态](docs/STATUS.md)
 
-> **实验性开发版本，尚不可上线。** 已实现房间路由、持久队列、本机 Web 管理、CrossTalk MSNP9/TWN 登录及会话驱动、Telegram 群组适配器与运行监督器。已在 Windows GitHub Actions 上完成三个专用 CrossTalk 账号的真实登录、互加联系人、非空名单持久化、在线状态、双向私聊收发、房间 /rooms、/join、/switch、/leave 指令、同房间 MSN 联系人转发（真实收到消息，不回显发送者）及跨房间隔离（2026-12-20）；已完成两个真实私密非话题 Telegram 测试群与两位 MSN 联系人的双向群聊转发及跨群隔离验收。没有使用旧版实现。
+> **实验性开发版本，尚不可上线。** 已实现房间路由、持久队列、本机 Web 管理、CrossTalk MSNP9/TWN 登录及会话驱动、Telegram 群组适配器与运行监督器。已在 Windows GitHub Actions 上完成三个专用 CrossTalk 账号的真实登录、互加联系人、非空名单持久化、在线状态、双向私聊收发、房间 /rooms、/join、/switch、/leave 指令、同房间 MSN 联系人转发（真实收到消息，不回显发送者）及跨房间隔离（2026-12-20）；已完成两个真实私密非话题 Telegram 测试群与两位 MSN 联系人的双向群聊转发及跨群隔离验收。联系人增加、删除、屏蔽、解除屏蔽，以及真实反向申请者验证后自动添加均已完成专项真实验收。没有使用旧版实现。
 
 ## 下一步计划
 
 1. 三个专用 CrossTalk 账号已通过真实登录、名单、私聊及多人房间转发/隔离；已完成指定真实 Telegram 测试群双向互联；真实 CrossTalk 离线补发、队列重启恢复及因真实套接字中断的监督器自动重连已验收；两个真实 Telegram 群聊双向互联与隔离已通过；下一步验证长时间双 worker 运行及其它管理和集成需求。
-2. 完成联系人增删、屏蔽、解除屏蔽及身份验证自动添加的 Web 管理流程。
+2. 已实现并真实验收 Web 管理 API 的联系人增删、屏蔽、解除屏蔽和 CrossTalk 账号控制证明后自动添加；管理页面视觉交互及常驻运行待验收。
 3. 完成现有 TGBridge、跨端身份绑定与 Console SSO/二步验证集成。
 4. 验收真实断线恢复、Windows 一键安装、Debian Docker 正式部署及其余需求。
 
@@ -54,7 +54,7 @@ python -m skyski_msn preflight-telegram --bot-id YOUR_BOT_ID --group-id YOUR_NEG
 
 将占位符替换成自己的机器人 ID / 群组 ID，通过环境变量 `SKYSKI_TELEGRAM_TOKEN` 提供 Telegram Token。CrossTalk 预检查只进行 Dispatch 协议版本协商，不登录；Telegram 预检查不取走更新、不修改 webhook、不发消息。预检查成功不代表实机互联成功。请使用独立的测试账号与群组。
 
-## 实验性联机（真实 CrossTalk 私聊及单测试群双向互联已验证）
+## 实验性联机（真实 CrossTalk 与双测试群互联已验证）
 
 仅使用专用测试账号及群组；不要使用日常账号密码，不要将密钥写进 Git、命令行参数、截图或日志。CrossTalk 官方主页发布过账号安全事故与重置密码公告，注册/登录前应查看最新服务说明。历史 MSNP9 通知与聊天线路为明文 TCP；仅 Passport 密码认证使用证书验证的 HTTPS。**不提供端到端加密保证。**
 
@@ -75,6 +75,10 @@ python -m skyski_msn run --bot-id YOUR_BOT_ID --acknowledge-legacy-plaintext
 `run` 启动前核验所有已启用群组，拒绝话题、频道、私聊，以及未预检查的群组。有新启用群组时先停止程序，在离线管理端配置后重新启动。管理员界面仍仅本机临时密钥。失败状态不会冒充送达；明确未发送的请求进入延迟队列，不确定结果不会自动重发。服务端拒绝账号密码时停止自动重试，等待人工检查。
 
 默认使用官方主站指南的 `.xyz` 服务配置；另有官方轻量站指南的 `.gay` 配置，可显式指定 `--crosstalk-profile gay`。如果服务重定向给独立后端 IP，默认拒绝未知地址；仅在独立核实其属于 CrossTalk 后通过 `--approved-server-ip` 指定。不会跳过 TLS 验证或自动向陌生 Passport 域名发送密码。
+
+### 联系人管理
+
+联机运行时，管理员可在本机 Web 管理页面查看联系人及状态、添加、删除、屏蔽、解除屏蔽；操作以服务端完整名单确认结果为准。尚未加入名单的反向申请者可在添加机器人后，与机器人私聊发送 `/verify`，收到短时随机验证码后在同一私聊中回复。确认账号控制权且服务器保存联系人后才开放正常私聊和房间指令；管理员删除或屏蔽的联系人不能通过这个流程绕过限制。验证不需要提供账号密码，也不代表 Telegram / Minecraft 跨端身份绑定。
 
 详细见 [连接设计及验收限制](docs/PROTOCOL.md)。
 
