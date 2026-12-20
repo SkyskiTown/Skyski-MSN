@@ -10,9 +10,10 @@ RETRYABLE_HTTP = frozenset({429,500,502,503,504})
 
 class TelegramError(RuntimeError):
     """Safe error metadata; retryable concerns the connection, not a send."""
-    def __init__(self, code=0, retry_after=0, *, retryable=None, reason=None):
+    def __init__(self, code=0, retry_after=0, *, retryable=None, reason=None, send_rejected=False):
         self.code = code
         self.retry_after = retry_after
+        self.send_rejected = send_rejected
         self.retryable = code in RETRYABLE_HTTP if retryable is None else retryable
         self.reason = reason or ({401:"authentication_failed",403:"forbidden",404:"authentication_failed",
                                    409:"polling_conflict",429:"rate_limited"}.get(code) or
@@ -93,12 +94,16 @@ class TelegramBot:
         if obj is None:
             raise TelegramError()
         if status!=200:
-            # Only a structured Telegram error may be treated as a
-            # definitive private-chat rejection (403). Fail closed on
-            # malformed/proxy replies, including redirects and bad tokens.
+            # Isolate a definitive rejection of THIS send only. Telegram
+            # may reject a private recipient/message with 400 or 403;
+            # read/identity failures and malformed/proxy replies must not
+            # be mistaken for a local message rejection. Never use the
+            # untrusted description to classify or report the error.
             if obj.get("ok") is not False:
                 raise TelegramError()
-            raise TelegramError(status)
+            rejected = (method == "sendMessage" and status in (400,403)
+                        and type(obj.get("error_code")) is int and obj["error_code"] == status)
+            raise TelegramError(status,send_rejected=rejected)
         if obj.get("ok") is not True or "result" not in obj:
             raise TelegramError()
         return obj["result"]

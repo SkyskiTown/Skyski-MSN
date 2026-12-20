@@ -253,6 +253,13 @@ class TelegramBridge:
         self.by_route={b.destination:b for b in bindings}
         self._open_at={d:t for d,t in self._open_at.items() if d in routes}
 
+    def _verify_polling(self):
+        self.bot.identify()
+        # Existing webhooks belong to the administrator. Make the conflict
+        # observable before consuming/confirming any Telegram updates.
+        if self.bot.webhook_active():
+            raise TelegramError(reason="webhook_active")
+
     def start(self):
         if self.started:
             raise RuntimeError("Bridge already started")
@@ -261,7 +268,7 @@ class TelegramBridge:
             # store before contacting Telegram. A missing grant is allowed
             # but will deny that binding until an administrator grants it.
             self.runtime.actor_granted(binding.actor(self.bot_id), *binding.destination).result()
-        self.bot.identify()
+        self._verify_polling()
         # Enable only explicitly opted-in routes. The unified host already
         # enabled capture before login; standalone adapters begin here, not
         # by replaying any old memory events.
@@ -328,7 +335,7 @@ class TelegramBridge:
         try:
             self.bot.send_text(user,text)
         except TelegramError as exc:
-            if exc.code!=403:
+            if not exc.send_rejected:
                 raise
 
     def _command(self,user,body):
@@ -497,7 +504,7 @@ class TelegramBridge:
                 try:
                     self.bot.send_text(msg[0],notice)
                 except TelegramError as exc:
-                    if exc.code!=403:
+                    if not exc.send_rejected:
                         raise
         return accepted
 
@@ -622,7 +629,7 @@ class TelegramBridge:
             try:
                 self.bot.send_text(int(actor.rsplit(".",1)[-1]),body)
             except TelegramError as exc:
-                if exc.code==403:
+                if exc.send_rejected:
                     self._finish_inbox_result(item.id,"rejected")
                     continue
                 self._finish_after_error(item.id,"unknown")
@@ -678,7 +685,7 @@ class TelegramBridge:
                 elif reverify_bot:
                     # Only recovery from API/transport failure needs getMe.
                     # Local queue pressure is not a Telegram auth failure.
-                    self.bot.identify()
+                    self._verify_polling()
                 reverify_bot=False
                 if stop.is_set():
                     break

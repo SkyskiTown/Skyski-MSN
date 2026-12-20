@@ -182,6 +182,14 @@ def check(chromium,screenshot=None):
                         # Operator fixes the clock/suspicious server batch; the
                         # same safe ledger is reopened, not cleared or reset.
                         fake.updates=[]
+                        # An existing webhook is a separate, read-only
+                        # blocker. Verify the actual UI without leaking URL.
+                        fake.webhook_url="https://example.invalid/private-hook"
+                        page.locator("#telegram-retry").click()
+                        expect(page.locator("#telegram-diagnostic")).to_contain_text("已配置 Webhook",timeout=10000)
+                        expect(page.locator("#telegram-diagnostic")).not_to_contain_text("private-hook")
+                        expect(page.locator("#telegram-retry")).to_be_visible()
+                        fake.webhook_url=""
                         page.locator("#telegram-retry").click()
                         expect(page.locator("#adapters")).to_contain_text("运行中",timeout=10000)
                         expect(page.locator("#telegram-retry")).to_be_hidden()

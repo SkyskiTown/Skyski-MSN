@@ -34,11 +34,14 @@ class Api:
         self.updates = []
         self.calls = []
         self.fail = False
+        self.webhook_url = ""
 
     def __call__(self, method, params, timeout):
         self.calls.append((method,params))
         if method == "getMe":
             result = {"id":BOT,"is_bot":True}
+        elif method == "getWebhookInfo":
+            result = {"url":self.webhook_url}
         elif method == "getUpdates":
             result = self.updates
         elif method == "sendMessage":
@@ -94,6 +97,30 @@ class BotTests(unittest.TestCase):
                        {"id":BOT,"is_bot":True} if m=="getMe" else value}).encode()))
             bot.identify()
             with self.assertRaises(TelegramError):bot.webhook_active()
+
+    def test_only_matching_structured_send_error_is_a_definite_rejection(self):
+        for status,raw,definite in (
+            (400,b'{"ok":false,"error_code":400,"description":"private details"}',True),
+            (403,b'{"ok":false,"error_code":403}',True),
+            (400,b'{"ok":false,"error_code":403}',False),
+            (403,b'{"ok":false}',False),
+            (403,b'{"ok":false,"error_code":true}',False),
+            (400,b'<html>gateway failure</html>',False),
+            (401,b'{"ok":false,"error_code":401}',False),
+            (429,b'{"ok":false,"error_code":429}',False),
+        ):
+            with self.subTest(status=status,raw=raw):
+                api=Api()
+                bot=TelegramBot(TOKEN,BOT,_request=api)
+                bot.identify()
+                with patch.object(bot,"_request",return_value=(status,raw)):
+                    with self.assertRaises(TelegramError) as send:
+                        bot.send_text(USER,"fixture")
+                    self.assertIs(send.exception.send_rejected,definite)
+                    self.assertNotIn("private details",str(send.exception))
+                    with self.assertRaises(TelegramError) as read:
+                        bot.get_updates(0)
+                    self.assertFalse(read.exception.send_rejected)
 
     def test_bad_updates_never_advance(self):
         api=Api()
@@ -749,13 +776,73 @@ class BridgeTests(unittest.TestCase):
     def test_blocked_telegram_recipient_does_not_kill_bridge(self):
         self.grant(); b=self.bridge(); self.online()
         self.emit("rejected delivery")
-        with patch.object(b.bot,"send_text",side_effect=TelegramError(403)):
+        with patch.object(b.bot,"send_text",side_effect=TelegramError(403,send_rejected=True)):
             self.assertEqual(b.forward_messages(),0)
         self.assertEqual(self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)[0].status,"rejected")
         self.emit("next message")
         self.assertEqual(b.forward_messages(),1)
         self.assertEqual(b.forward_messages(),0)
         self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],["next message"])
+
+    def test_definite_bad_request_is_local_and_other_route_is_delivered(self):
+        self.grant()
+        other_peer="another@example.invalid"
+        other=Binding(USER+1,DEST[0],DEST[1],other_peer,receive=True)
+        other_actor=other.actor(BOT)
+        self.runtime.grant_actor(other_actor,*other.destination).result(5)
+        b=self.bridge([self.binding,other])
+        ref=self.online()
+        self.clients[-1].roster_fixture[other_peer]=ContactView(
+            other_peer,"Another","NLN",True,True,in_allow_list=True)
+        self.runtime.set_allowed_peers(ref,[PEER,other_peer]).result(5)
+        self.emit("rejected delivery")
+        self.clients[-1].events=[("message",other_peer,"Another","other route")]
+        wait_for(lambda:bool(self.runtime.telegram_inbox_history(other_actor,*other.destination).result(5)))
+        self.emit("next message")
+        original=b.bot._request
+
+        def request(method,params,timeout):
+            if method=="sendMessage" and params["text"]=="rejected delivery":
+                self.api.calls.append((method,params))
+                return 400,b'{"ok":false,"error_code":400,"description":"private detail"}'
+            return original(method,params,timeout)
+
+        with patch.object(b.bot,"_request",side_effect=request):
+            self.assertEqual(b.forward_messages(),2)
+            self.assertEqual(b.forward_messages(),0)
+        self.assertEqual([r.status for r in self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)],
+                         ["sent","rejected"])
+        self.assertEqual([r.status for r in self.runtime.telegram_inbox_history(other_actor,*other.destination).result(5)],
+                         ["sent"])
+        self.assertEqual([(p["chat_id"],p["text"]) for m,p in self.api.calls if m=="sendMessage"],
+                         [(USER,"rejected delivery"),(USER+1,"other route"),(USER,"next message")])
+        self.assertEqual(self.runtime.snapshot().connection,ref)
+
+    def test_rejected_control_reply_does_not_block_next_update(self):
+        self.grant(); b=self.bridge()
+        self.api.updates=[update(1,"/id",user=USER+1),update(2,"ordinary text")]
+        original=b.bot._request
+        def request(method,params,timeout):
+            if method=="sendMessage":
+                self.api.calls.append((method,params))
+                return 400,b'{"ok":false,"error_code":400}'
+            return original(method,params,timeout)
+        with patch.object(b.bot,"_request",side_effect=request):
+            self.assertEqual(b.poll_updates(),1)
+        self.assertEqual(b.ledger.offset(),3)
+        self.assertEqual(len(self.runtime.list_jobs(ACTOR).result(5)),1)
+
+    def test_malformed_send_error_stops_worker_without_replay(self):
+        self.grant(); b=self.bridge(); self.online()
+        self.emit("ambiguous reply")
+        self.emit("later pending")
+        with patch.object(b.bot,"_request",return_value=(400,b'{"ok":false}')):
+            with self.assertRaises(TelegramError):
+                b.forward_messages()
+        self.assertEqual([r.status for r in self.runtime.telegram_inbox_history(ACTOR,*DEST).result(5)],
+                         ["pending","unknown"])
+        self.assertEqual(b.forward_messages(),1)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],["later pending"])
 
     def test_poll_retry_read_only_and_stop(self):
         self.grant(); b=self.bridge()
@@ -788,11 +875,13 @@ class BridgeTests(unittest.TestCase):
         states=[]
         fail=[TelegramError(503)]*8+[TelegramError(429,120)]
         with patch.object(b.bot,"identify",side_effect=fail+[BOT]) as identify, \
+                patch.object(b.bot,"webhook_active",return_value=False) as webhook, \
                 patch.object(b.bot,"get_updates",return_value=[]) as poll:
             b.run(stop,on_state=states.append)
         self.assertEqual(stop.waits,[1,2,4,8,16,32,60,60,120,0.25])
         self.assertEqual(states,["recovering"]*9+["running"])
         self.assertEqual(identify.call_count,10)
+        self.assertEqual(webhook.call_count,1)
         self.assertEqual(poll.call_count,1)
         self.assertTrue(b.started)
         self.assertEqual(b.ledger.offset(),0)

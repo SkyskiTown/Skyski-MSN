@@ -328,6 +328,34 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(w.request("/healthz")[0],200)
         self.assertEqual(len(h._workers),1)
 
+    def test_webhook_is_read_only_startup_blocker_and_retry_preserves_msn(self):
+        self.api.webhook_url="https://example.invalid/private-hook"
+        h,w=self.host(False,True)
+        wait_for(lambda:h.telegram_diagnostic()["retryable"])
+        self.assertEqual(self.api.calls,[("getMe",{}),("getWebhookInfo",{})])
+        status=w.post("/api/status")[1]
+        self.assertEqual(status["telegram_diagnostic"],{"reason":"webhook_active","retryable":True})
+        self.assertNotIn("private-hook",str(status))
+        self.assertEqual(w.request("/healthz")[0],503)
+        self.grant_telegram(w)
+        generation=self.connect(h,w)
+        self.clients[-1].events=[("message",PEER,"Fixture","queued with webhook active")]
+        wait_for(lambda:bool(h.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)))
+        self.assertEqual(h.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)[0].status,"pending")
+        # The bridge must not remove a webhook, even on owner retry.
+        self.assertEqual(w.post("/api/telegram/retry")[0],202)
+        wait_for(lambda:h.telegram_diagnostic()["retryable"])
+        self.assertEqual([m for m,p in self.api.calls],["getMe","getWebhookInfo"]*2)
+        self.api.webhook_url=""
+        self.assertEqual(w.post("/api/telegram/retry")[0],202)
+        wait_for(lambda:h.runtime.telegram_inbox_history(TG_ACTOR,*DEST).result(3)[0].status=="sent")
+        self.assertEqual(h.runtime.snapshot().connection.generation,generation)
+        self.assertEqual(len(self.clients),1)
+        self.assertEqual([p["text"] for m,p in self.api.calls if m=="sendMessage"],
+                         ["queued with webhook active"])
+        self.assertFalse(any(m in ("deleteWebhook","setWebhook") for m,p in self.api.calls))
+        self.assertEqual(w.request("/healthz")[0],200)
+
     def test_disabled_telegram_cannot_start_from_web(self):
         h,w=self.host(False,False)
         self.assertEqual(w.post("/api/telegram/retry")[0],409)
