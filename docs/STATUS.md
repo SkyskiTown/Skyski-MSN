@@ -1,6 +1,6 @@
 # 开发状态 / Development status
 
-本项目为从零重写的开发版本。真实 CrossTalk 双账号登录、名单、私聊收发与基础房间指令已完成阶段验收；多联系人及 Telegram 互联仍待实机验证。
+本项目为从零重写的开发版本。真实 CrossTalk 三账号登录、名单、私聊收发、基础房间指令、同房间 MSN 转发与隔离已完成阶段验收；Telegram 群聊互联仍待实机验证。
 
 ## 已实现、可离线测试
 - SQLite 事务房间路由、联系人参与状态、公开/加码/隐藏房间、单房间、群间隔离。
@@ -23,16 +23,16 @@
 - 登录验收：[GitHub Actions #50586625291](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50586625291)
 - 跨平台验收：[GitHub Actions #50586625266](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50586625266)
 
-第五批：实际双账号登录与互相添加联系人成功，重新登录后双方非空名单（各 1 人）及在线状态已验证。第一次反向 ADD 返回 216，但第二次重登确认双方实际名单均有 FL/AL/RL，不能将第一次响应视为添加失败或盲目重试。真实私聊第一次尝试被本地安全策略拒绝，实际 XFR SB 返回端口 1865；已限定为可信 IP 上的 Switchboard 专用端口，仍需继续实测消息。第三个账号的两项 Secrets 尚未在工作流中提供，未进行多人联机验收。
+第五批：实际双账号登录与互相添加联系人成功，重新登录后双方非空名单（各 1 人）及在线状态已验证。第一次反向 ADD 返回 216，但第二次重登确认双方实际名单均有 FL/AL/RL，不能将第一次响应视为添加失败或盲目重试。真实私聊第一次尝试被本地安全策略拒绝，实际 XFR SB 返回端口 1865；已限定为可信 IP 上的 Switchboard 专用端口，仍需继续实测消息。本次脚本错误地读取了第三账号的环境变量名，未进行多人联机验收（第七批修正）。
 - [首次验证 #50606826376](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50606826376)
 - [名单与在线状态验证 #50607029898](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50607029898)
 
-第六批：2026-12-20 Windows 真实双账号验收成功。双方通过实际 Switchboard 消息取得 ACK，接收端数据库核对了完整中英文及 Emoji；机器人由实际私聊接收 /rooms、/join、/leave 并返回响应。房间内消息生成正确的虚拟 Telegram 目标任务，并排除了发送者回显，但没有调用 Telegram API、没有向任何真实群组发送消息。第三个账号的两项 Secrets 未配置，多联系人转发与跨房间隔离尚未进行真实联机验收。同提交本地 49 项测试与 Windows/Linux Python 3.11/3.12、Docker 五项 CI 全部通过。
+第六批：2026-12-20 Windows 真实双账号验收成功。双方通过实际 Switchboard 消息取得 ACK，接收端数据库核对了完整中英文及 Emoji；机器人由实际私聊接收 /rooms、/join、/leave 并返回响应。房间内消息生成正确的虚拟 Telegram 目标任务，并排除了发送者回显，但没有调用 Telegram API、没有向任何真实群组发送消息。本次第三账号环境变量名称拼接错误，多联系人转发与跨房间隔离尚未进行真实联机验收（第七批修正）。同提交本地 49 项测试与 Windows/Linux Python 3.11/3.12、Docker 五项 CI 全部通过。
 - [真实私聊验收 #50607180732](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50607180732)
 - [跨平台验收 #50607180717](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50607180717)
 
-## 尚未完成 / Not accepted
-- **真实多 MSN 联系人房间转发、跨房间隔离、离线状态/补发及 Telegram 群组双向联机验收。** 已验证两个专用账号真实登录、非空联系人名单、在线状态、双向私聊与基础房间指令；尚不代表整条群聊互联链路通过。
+第七批：2026-12-20，Windows 三个专用 CrossTalk 账号联机验收通过。此前错误地将第三账号的环境变量命名为 TEST_2_ACCOUNT/TEST_2_PASSWORD；实际配置为 TEST_ACCOUNT_2/TEST_PASSWORD_2，已修正并增加回归测试。四个机器人与测试联系人方向的名单均已确认，服务器返回 216 时通过重新登录的名单确认实际持久化，而非盲目重试。两个测试联系人与机器人真实双向私聊均取得 ACK 且接收端文本完全匹配；两人加入同一房间后，实际收到另一人经机器人转发的消息，无发送者回显任务；第二联系人通过 /switch 切换房间后，未生成跨房间 MSN 任务，随后两人实际 /leave 成功。Telegram 仅验证虚拟目标的本地队列，未调用真实 API。51 项本地测试及同提交五项跨平台/Docker CI 全部通过。\n- [三账号真实验收 #50608353546](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50608353546)\n- [跨平台验收 #50608353539](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50608353539)\n\n## 尚未完成 / Not accepted
+- **真实离线状态/补发、Telegram 群组双向联机验收。** 已验证三个专用账号登录、非空联系人名单、在线状态、双向私聊、基础房间指令、同房间 MSN 转发与跨房间隔离；尚不代表整条群聊互联链路通过。
 - 联系人增删、屏蔽、解除屏蔽的 Web 操作流程和身份验证自动添加；底层已实现名单变更协议而未开放 Web 调度。MSN 协议不提供稳定的全局消息 ID；重连跨会话的重复消息不保证识别。
 - 运行监督器的真实网络故障、异常恢复、发送限速与防回环的实机验收；待发容量为 10,000 条，达到上限时记录故障，不宣称已送达。
 - 现有 TGBridge API/配置兼容、MC 端身份验证、跨端绑定、Console SSO/二步验证/停用联动；Web 历史分页/搜索等完整交互。
