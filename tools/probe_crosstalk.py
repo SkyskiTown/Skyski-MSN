@@ -10,6 +10,7 @@ import ipaddress
 import socket
 import ssl
 import sys
+from urllib.parse import urlsplit
 
 from skyski_msn.crosstalk import EndpointPolicy
 from skyski_msn.msnp import WireError
@@ -71,6 +72,19 @@ def probe_passport(profile):
             return False
         try:
             endpoint = fields(values[0]).get("dalogin")
+            if endpoint:
+                # Only the public, unauthenticated discovery scheme, hostname,
+                # port and simple path; never userinfo, query data or full headers.
+                try:
+                    u = urlsplit(endpoint if "://" in endpoint else "https://" + endpoint)
+                    host = u.hostname or "(missing)"
+                    if len(host) > 253 or not all(c.isalnum() or c in ".-" for c in host):
+                        host = "(invalid)"
+                    path = u.path if len(u.path) <= 100 and all(c.isalnum() or c in "/_.-" for c in u.path) else "(omitted)"
+                    print("  Advertised public DALogin:",
+                          "scheme="+u.scheme, "host="+host, "port="+str(u.port), "path="+path, flush=True)
+                except ValueError:
+                    print("  Advertised public DALogin: malformed", flush=True)
             Passport(profile)._safe_url(endpoint)
         except WireError as exc:
             print("  Passport Nexus discovery: FAIL (" + str(exc) + ")", flush=True)
