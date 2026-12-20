@@ -85,11 +85,24 @@ def probe_passport(profile):
                           "scheme="+u.scheme, "host="+host, "port="+str(u.port), "path="+path, flush=True)
                 except ValueError:
                     print("  Advertised public DALogin: malformed", flush=True)
-            Passport(profile)._safe_url(endpoint)
+            client = Passport(profile)
+            validated = client._safe_url(endpoint)
         except WireError as exc:
             print("  Passport Nexus discovery: FAIL (" + str(exc) + ")", flush=True)
             return False
         print("  Passport Nexus discovery: PASS (approved HTTPS login URL)", flush=True)
+        try:
+            # Request without Authorization to prove the distinct login
+            # hostname is reachable using ordinary certificate verification.
+            login_status, _ = client._get(validated, {})
+            print("  Passport login endpoint unauthenticated HTTPS status:", login_status, flush=True)
+            if login_status not in (200, 400, 401, 403):
+                print("  Passport login endpoint: FAIL (unexpected HTTP response)", flush=True)
+                return False
+        except WireError as exc:
+            print("  Passport login endpoint: FAIL (" + str(exc) + ")", flush=True)
+            return False
+        print("  Passport login endpoint: PASS (TLS and HTTP; no credentials)", flush=True)
         return True
     except ssl.SSLError:
         print("  Passport TLS: FAIL (certificate or TLS handshake)", flush=True)

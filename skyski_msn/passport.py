@@ -17,6 +17,14 @@ PROFILES = {
     "xyz": ("ms.msgrsvcs.ctsrv.xyz", "pp.login.ugnet.xyz"),
     "gay": ("ms.msgrsvcs.ctsrv.gay", "pp.login.ugnet.gay"),
 }
+# On 2026-12-20 the certificate-validated .xyz Nexus returned
+# DALogin=https://ctas.login.ugnet.xyz/login2.srf during a real
+# credential-free Windows Actions probe. Approve only that exact host,
+# not arbitrary subdomains, IP addresses or unrelated redirects.
+LOGIN_HOSTS = {
+    "xyz": frozenset(("pp.login.ugnet.xyz", "ctas.login.ugnet.xyz")),
+    "gay": frozenset(("pp.login.ugnet.gay",)),
+}
 _FIELD = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,31}=[!-~]{1,2048}")
 _SECRET_HEADER = frozenset(("sign-in", "pwd", "orgverb", "orgurl", "from-pp", "da-status"))
 
@@ -46,6 +54,7 @@ class Passport:
         if profile not in PROFILES:
             raise ValueError("invalid_crosstalk_profile")
         self.host=PROFILES[profile][1]
+        self.login_hosts=LOGIN_HOSTS[profile]
         self._request=request or self._https
 
     def _safe_url(self,value,base=None):
@@ -57,8 +66,9 @@ class Passport:
             value="https://"+value
         try:
             parsed=urlsplit(value)
-            if (parsed.scheme!="https" or parsed.netloc.lower() not in (self.host,self.host+":443")
-                or parsed.hostname!=self.host or parsed.port not in (None,443) or parsed.fragment
+            if (parsed.scheme!="https" or parsed.hostname not in self.login_hosts
+                or parsed.netloc.lower() not in (parsed.hostname, parsed.hostname+":443")
+                or parsed.port not in (None,443) or parsed.fragment
                 or not parsed.path.startswith("/") or parsed.path.startswith("//")):
                 raise ValueError()
         except ValueError:
@@ -66,9 +76,9 @@ class Passport:
         return value
 
     def _https(self,url,headers):
-        u=urlsplit(url)
+        u=urlsplit(self._safe_url(url))
         path=u.path+("?" + u.query if u.query else "")
-        conn=http.client.HTTPSConnection(self.host,443,timeout=10,context=ssl.create_default_context())
+        conn=http.client.HTTPSConnection(u.hostname,443,timeout=10,context=ssl.create_default_context())
         try:
             conn.request("GET",path,headers={**headers,"Connection":"close","User-Agent":"Skyski-MSN/0.1"})
             resp=conn.getresponse()

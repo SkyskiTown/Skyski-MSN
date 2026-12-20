@@ -4,6 +4,7 @@ import socket
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch, MagicMock
 from pathlib import Path
 
 from skyski_msn.core import Router
@@ -75,6 +76,31 @@ class TestPassport(unittest.TestCase):
         self.assertIn("sign-in=robot%40example.invalid",header)
         self.assertIn("pwd=a%2Cb%20%25%20%2F%20%E4%B8%AD%E6%96%87",header)
         self.assertEqual(calls[1][1],calls[2][1])
+
+    def test_real_discovered_login_host_uses_distinct_tls_connection(self):
+        from skyski_msn.passport import Passport
+        received=[]
+        def request(url,headers):
+            received.append((url,headers))
+            if not headers:
+                return 200,[("PassportURLs","DALogin=ctas.login.ugnet.xyz/login2.srf")]
+            return 200,[("Authentication-Info","Passport1.4 da-status=success,from-PP='t=fixture&p=fixture'")]
+        self.assertEqual(Passport(request=request).ticket(BOT,"fixture","lc=1033"),"t=fixture&p=fixture")
+        self.assertEqual(received[0],("https://pp.login.ugnet.xyz/rdr/pprdr.asp",{}))
+        self.assertEqual(received[1][0],"https://ctas.login.ugnet.xyz/login2.srf")
+        self.assertIn("pwd=fixture",received[1][1]["Authorization"])
+        response=MagicMock()
+        response.status=401;response.getheaders.return_value=[]
+        with patch("skyski_msn.passport.http.client.HTTPSConnection") as connection:
+            connection.return_value.getresponse.return_value=response
+            Passport()._https("https://ctas.login.ugnet.xyz/login2.srf",{})
+            self.assertEqual(connection.call_args.args,("ctas.login.ugnet.xyz",443))
+            self.assertEqual(connection.return_value.request.call_args.args,("GET","/login2.srf"))
+        for endpoint in ("https://ctas.login.ugnet.xyz.evil.invalid/login2.srf",
+                         "http://ctas.login.ugnet.xyz/login2.srf",
+                         "https://another.login.ugnet.xyz/login2.srf"):
+            with self.assertRaisesRegex(WireError,"passport_untrusted_url"):
+                Passport()._safe_url(endpoint)
 
     def test_no_password_to_untrusted_hosts_or_insecure_urls(self):
         for endpoint in ("https://other.invalid/login","http://pp.login.ugnet.xyz/login",
