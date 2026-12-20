@@ -2,11 +2,11 @@
 
 [English](README.en.md) | [需求与验收标准](docs/REQUIREMENTS.md) | [开发状态](docs/STATUS.md)
 
-> **实验性开发版本，尚不可上线。** 已实现房间路由、持久队列、本机 Web 管理、CrossTalk MSNP9/TWN 登录及会话驱动、Telegram 群组适配器与运行监督器。已在 Windows GitHub Actions 上完成真实 CrossTalk 账号登录及空联系人名单同步（2026-12-20）；真实非空联系人、私聊收发、Telegram 群聊双向转发仍待验收。没有使用旧版实现。
+> **实验性开发版本，尚不可上线。** 已实现房间路由、持久队列、本机 Web 管理、CrossTalk MSNP9/TWN 登录及会话驱动、Telegram 群组适配器与运行监督器。已在 Windows GitHub Actions 上完成两个专用 CrossTalk 账号的真实登录、互加联系人、非空名单持久化、在线状态、双向私聊收发及房间 /rooms、/join、/leave 指令（2026-12-20）；多 MSN 联系人同房间转发及 Telegram 群聊双向转发仍待实机验收。没有使用旧版实现。
 
 ## 下一步计划
 
-1. 真实 CrossTalk 登录及空 Roster 已通过；使用专用测试联系人与 Telegram 测试群验证非空 Roster、私聊及群聊双向转发，校正实际服务协议差异。
+1. 两个专用 CrossTalk 账号已实际通过登录、名单与私聊收发；配置第三个测试账号验证多人房间，再使用独立 Telegram 测试群验收实际双向互联。
 2. 完成联系人增删、屏蔽、解除屏蔽及身份验证自动添加的 Web 管理流程。
 3. 完成现有 TGBridge、跨端身份绑定与 Console SSO/二步验证集成。
 4. 验收真实断线恢复、Windows 一键安装、Debian Docker 正式部署及其余需求。
@@ -54,7 +54,7 @@ python -m skyski_msn preflight-telegram --bot-id YOUR_BOT_ID --group-id YOUR_NEG
 
 将占位符替换成自己的机器人 ID / 群组 ID，通过环境变量 `SKYSKI_TELEGRAM_TOKEN` 提供 Telegram Token。CrossTalk 预检查只进行 Dispatch 协议版本协商，不登录；Telegram 预检查不取走更新、不修改 webhook、不发消息。预检查成功不代表实机互联成功。请使用独立的测试账号与群组。
 
-## 实验性联机（登录已验证，消息互联尚未验收）
+## 实验性联机（CrossTalk 私聊已验证，Telegram 互联尚未验收）
 
 仅使用专用测试账号及群组；不要使用日常账号密码，不要将密钥写进 Git、命令行参数、截图或日志。CrossTalk 官方主页发布过账号安全事故与重置密码公告，注册/登录前应查看最新服务说明。历史 MSNP9 通知与聊天线路为明文 TCP；仅 Passport 密码认证使用证书验证的 HTTPS。**不提供端到端加密保证。**
 

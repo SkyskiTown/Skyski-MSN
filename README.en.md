@@ -2,11 +2,11 @@
 
 [简体中文](README.md) | [Requirements](docs/REQUIREMENTS.md) | [Development status](docs/STATUS.md)
 
-**Experimental development version — not production-ready.** The clean rewrite includes a direct CrossTalk MSNP9/TWN driver, roster synchronization, private Switchboard management, Telegram group adapter, durable router and supervised runtime. Real CrossTalk login and an empty roster synchronization passed on Windows GitHub Actions on 2026-12-20. Nonempty live roster, private messages and real Telegram group relay remain unverified. Local protocol/socket and simulated API tests are not evidence of live message delivery.
+**Experimental development version — not production-ready.** The clean rewrite includes a direct CrossTalk MSNP9/TWN driver, roster synchronization, private Switchboard management, Telegram group adapter, durable router and supervised runtime. Two dedicated CrossTalk accounts passed real login, mutual contact setup, persistent nonempty roster, online presence, bidirectional private text and /rooms, /join, /leave controls on Windows GitHub Actions on 2026-12-20. Live multi-contact fanout and actual Telegram group relay remain unverified. Local protocol/socket and simulated API tests are not evidence of live message delivery.
 
 ## Next steps
 
-1. Real CrossTalk login and empty roster passed; verify a nonempty roster, private messages and bidirectional relay using dedicated test contacts and groups.
+1. Real two-account CrossTalk login, roster and bidirectional private messages passed; use a third dedicated test account to verify multi-contact rooms, then a dedicated Telegram group to verify live bidirectional relay.
 2. Finish Web contact add/remove/block/unblock and verified automatic additions.
 3. Verify existing TGBridge integration, end-user identity binding, and Console SSO/MFA.
 4. Independently accept resilience, Windows installation and Linux deployment.
