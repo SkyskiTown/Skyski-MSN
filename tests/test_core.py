@@ -232,7 +232,7 @@ class CoreTests(unittest.TestCase):
         finally:
             db.close()
         self.r=Router(self.db,clock=lambda:self.clock)
-        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0],2)
+        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0],3)
         self.assertEqual(self.r.admin_history("private",ALICE)[0]["body"],"keep")
         self.r.register_contact(ALICE,"Alice",eligible=True,online=True)
         self.assertEqual(self.r.claim("msn").body,"keep")

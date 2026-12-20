@@ -1,6 +1,7 @@
 "use strict";
 const $=id=>document.getElementById(id);
-let key="",page="dashboard",lang="zh",epoch=0;
+let key="",page="dashboard",lang="zh",epoch=0,contactTimer=null;
+function stopContactRefresh(){if(contactTimer!==null){clearInterval(contactTimer);contactTimer=null}}
 const tr=(zh,en)=>lang==="zh"?zh:en;
 const elt=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=String(text);if(cls)e.className=cls;return e};
 function btn(text,fn){const b=elt("button",text);b.type="button";b.addEventListener("click",fn);return b}
@@ -16,7 +17,7 @@ async function api(path,body){
   if(!res.ok)throw Error(data.error||"request_failed");
   return data;
 }
-function lock(){++epoch;key="";$("content").replaceChildren();$("notice").textContent="";$("workspace").hidden=true;$("login").hidden=false;$("lock").hidden=true;$("key").value=""}
+function lock(){stopContactRefresh();++epoch;key="";$("content").replaceChildren();$("notice").textContent="";$("workspace").hidden=true;$("login").hidden=false;$("lock").hidden=true;$("key").value=""}
 $("lock").addEventListener("click",lock);
 $("unlock").addEventListener("submit",async e=>{e.preventDefault();key=$("key").value;$("key").value="";try{await api("/api/status");$("login").hidden=true;$("workspace").hidden=false;$("lock").hidden=false;render()}catch{lock();alert("Authentication failed / 认证失败")}});
 const navNames={dashboard:["工作台","Dashboard"],messages:["消息","Messages"],bridge:["互联","Rooms & identities"],settings:["设置","Settings"]};
@@ -36,6 +37,7 @@ function historyPanel(kind,keyValue,rows){
   return p;
 }
 async function render(){
+  stopContactRefresh();
   const generation=epoch, current=page;const root=$("content");root.replaceChildren();notice("");
   for(const b of document.querySelectorAll("nav button")){b.textContent=tr(...navNames[b.dataset.page]);b.setAttribute("aria-current",b.dataset.page===page?"page":"false")}
   try{
@@ -63,6 +65,7 @@ async function render(){
       if(epoch!==generation||page!==current)return;
       const tabs=elt("div",undefined,"row"),detail=elt("div");root.append(tabs,detail);
       function showRooms(){
+        stopContactRefresh();
         detail.replaceChildren();const list=panel(tr("房间","Rooms")),editor=panel(tr("房间设置","Room settings"));detail.append(list,editor);
         function edit(room={}){
           editor.replaceChildren(elt("h3",tr("房间设置","Room settings")));const form=elt("form");
@@ -87,11 +90,49 @@ async function render(){
         edit();
       }
       function showContacts(){
-        detail.replaceChildren();const p=panel(tr("联系人与身份","Contacts & identities"));
-        p.append(elt("p",tr("当前为查阅界面，真实 CrossTalk 联系人修改及身份验证传输尚未接入。","Read-only at this stage; live contact changes and identity proof adapters are pending."),"muted"));
-        for(const c of contacts)p.append(elt("p",c.name+" · "+c.address+" · "+(c.room||"—")+" · "+(c.online?tr("在线","Online"):tr("离线","Offline"))));
-        for(const id of ids)p.append(elt("p",id.platform+" · "+id.name+" · "+id.identity));
-        detail.append(p)
+        stopContactRefresh();detail.replaceChildren();
+        const p=panel(tr("联系人","Contacts")),list=elt("div"),jobs=panel(tr("最近的名单操作","Recent contact operations")),identity=panel(tr("已观察到的身份","Observed identities"));
+        const form=elt("form"),address=field(form,tr("CrossTalk 账号","CrossTalk account"),"","email");address.required=true;
+        const add=elt("button",tr("添加联系人","Add contact"));add.type="submit";form.append(add);p.append(form,list);
+        for(const id of ids)identity.append(elt("p",id.platform+" · "+id.name+" · "+id.identity));
+        if(!ids.length)identity.append(elt("p",tr("暂无身份记录","No identities"),"muted"));
+        detail.append(p,jobs,identity);
+        const states={pending:["等待处理","Queued"],working:["处理中","Processing"],unknown:["待重新同步","Awaiting roster sync"],succeeded:["服务端已确认","Confirmed"],rejected:["被拒绝","Rejected"],review:["需人工检查","Needs review"]};
+        const actions={add:["添加","Add"],delete:["删除","Delete"],block:["屏蔽","Block"],unblock:["解除屏蔽","Unblock"]};
+        const active=new Set(["pending","working","unknown"]);let refreshing=false;
+        const visible=()=>epoch===generation&&page===current&&list.isConnected;
+        async function requestAction(peer,operation,button){
+          if(!visible())return;
+          if((operation==="delete"||operation==="block")&&!confirm(tr("此操作会结束该联系人当前的房间参与并取消待发消息。继续？","This will end the contact's current room membership and cancel pending messages. Continue?")))return;
+          button.disabled=true;
+          try{await api("/api/contact-action",{peer,operation});if(operation==="add")address.value="";
+            notice(tr("已加入后台队列，等待 CrossTalk 确认。","Queued; awaiting CrossTalk confirmation."));await refresh()}
+          catch(err){notice(err.message)}finally{button.disabled=false}
+        }
+        form.onsubmit=e=>{e.preventDefault();requestAction(address.value,"add",add)};
+        async function refresh(){
+          if(!visible()||refreshing)return;refreshing=true;
+          try{
+            const [roster,operations]=await Promise.all([api("/api/contacts"),api("/api/contact-actions")]);if(!visible())return;
+            list.replaceChildren();const latest=new Map();for(const j of operations){if(!latest.has(j.peer))latest.set(j.peer,j)}
+            for(const c of roster){
+              const item=elt("div",undefined,"contact-item"),line=elt("div",undefined,"row");
+              const blocked=(c.flags&4)!==0||c.policy==="blocked";
+              const state=blocked?((c.flags&4)!==0?tr("已屏蔽","Blocked"):tr("本地屏蔽，待同步","Blocked locally, awaiting sync")):c.policy==="deleted"?((c.flags&3)===0?tr("已删除","Deleted"):tr("本地删除，待同步","Deleted locally, awaiting sync")):c.eligible?tr("已添加","Added"):c.policy==="pending"?tr("待验证或确认","Pending verification or confirmation"):tr("未添加","Not added");
+              line.append(elt("strong",c.name+" · "+c.address),elt("small",state+" · "+(c.server_online?tr("在线","Online"):tr("离线","Offline"))+" · "+(c.room||"—")));
+              const controls=elt("div",undefined,"row"),j=latest.get(c.address),busy=j&&active.has(j.state);
+              const operationsForContact=blocked?["unblock","delete"]:c.eligible?["block","delete"]:["add","block","delete"];
+              for(const op of operationsForContact){const b=btn(tr(...actions[op]),()=>requestAction(c.address,op,b));b.disabled=!!busy;controls.append(b)}
+              if(j)controls.append(elt("small",tr(...actions[j.operation])+" · "+tr(...states[j.state])+(j.reason?" · "+j.reason:"")));
+              item.append(line,controls);list.append(item)
+            }
+            if(!roster.length)list.append(elt("p",tr("暂无联系人","No contacts"),"muted"));
+            jobs.replaceChildren(elt("h3",tr("最近的名单操作","Recent contact operations")));
+            for(const j of operations.slice(0,15))jobs.append(elt("p",j.peer+" · "+tr(...actions[j.operation])+" · "+tr(...states[j.state])+(j.reason?" · "+j.reason:"")));
+            if(!operations.length)jobs.append(elt("p",tr("暂无操作","No operations"),"muted"))
+          }catch(err){if(visible())notice(err.message)}finally{refreshing=false}
+        }
+        refresh();contactTimer=setInterval(()=>{if(visible()&&!document.hidden)refresh()},5000)
       }
       tabs.append(btn(tr("房间","Rooms"),showRooms),btn(tr("联系人与身份","Contacts & identities"),showContacts));showRooms();
     }else{

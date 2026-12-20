@@ -88,6 +88,8 @@ class Handler(BaseHTTPRequestHandler):
                 data=router.rooms()
             elif route.path=="/api/contacts":
                 data=router.contacts()
+            elif route.path=="/api/contact-actions":
+                data=router.contact_actions()
             elif route.path=="/api/identities":
                 data=router.identities()
             elif route.path=="/api/history":
@@ -131,6 +133,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise RuleError("new_group_requires_restart_and_preflight")
                 router.save_room(**data)
                 result={"ok":True}
+            elif self.path=="/api/contact-action":
+                if set(data)!={"peer","operation"}:
+                    raise ValueError()
+                result={"id":router.queue_contact_action(**data),"status":"queued"}
             elif self.path=="/api/private-reply":
                 if set(data)!={"peer","text"}:
                     raise ValueError()

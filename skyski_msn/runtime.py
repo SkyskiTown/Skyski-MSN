@@ -65,6 +65,8 @@ class Runtime:
                 sender=PacedSender(MSNAdapter(self.router,driver))
                 while not self._stop.is_set():
                     driver.poll()
+                    if hasattr(driver,"process_contact_action"):
+                        driver.process_contact_action()
                     try:
                         sender.step()
                     except DeliveryNotAttempted:

@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import hashlib
 import ipaddress
 import re
+import secrets
+import hmac
 import socket
 import time
 from urllib.parse import unquote, quote
@@ -317,7 +319,8 @@ class Notification:
             if len(a)!=6 or a[2]!="CKI" or len(self.invitations)>=MAX_SESSIONS:
                 raise WireError("invalid_switchboard_invite")
             peer=address(a[4])
-            if self.ready and self.contacts.get(peer) and self.contacts[peer].eligible:
+            if self.ready and self.contacts.get(peer) and (self.contacts[peer].eligible or
+                    self.contacts[peer].flags & 8 and not self.contacts[peer].flags & 4):
                 self.invitations.append((peer,a[0],a[1],a[3]))
         elif f.command in ("OUT","XFR","SYN","LST","LSG") or f.command.isdigit():
             raise WireError("notification_session_invalid")
@@ -405,21 +408,25 @@ class CrossTalkDriver:
         self.sessions={}
         self.prefix=uuid.uuid4().hex
         self.counter=0
+        self.verifications={}
+        self.verify_cooldowns={}
 
     def _contact(self,row):
-        self.router.register_contact(row.peer,row.name,eligible=row.eligible,online=row.online)
-        if not row.eligible or not row.online:
+        self.router.register_contact(row.peer,row.name,eligible=row.eligible,online=row.online,flags=row.flags)
+        if not self.router.can_verify_contact(row.peer) and (not self.router.can_relay_contact(row.peer) or not row.online):
             self._close_peer(row.peer)
 
     def login(self,password):
         rows=self.ns.login(password)
         try:
-            self.router.replace_roster((x.peer,x.name,x.eligible,x.online) for x in rows)
+            self.router.replace_roster((x.peer,x.name,x.eligible,x.online,x.flags) for x in rows)
+            self.router.reconcile_contact_actions()
         except BaseException:
             self.close()
             raise
 
     def _close_peer(self,peer):
+        self.verifications.pop(peer,None)
         sb=self.sessions.pop(peer,None)
         if sb is not None:
             sb.close()
@@ -441,21 +448,76 @@ class CrossTalkDriver:
         self.sessions[peer]=sb
         return sb
 
+    def _can_receive(self,peer):
+        row=self.ns.contacts.get(peer)
+        return bool(row and not row.flags&4 and (
+            row.eligible and self.router.can_relay_contact(peer) or
+            row.flags&8 and self.router.can_verify_contact(peer)))
+
+    def _verification(self,peer,text):
+        # Reverse-only invitations may carry ONLY verification commands. The
+        # nonce proves control of the authenticated MSN peer, not any other
+        # platform identity. Never record or relay the challenge or chat.
+        if not self.router.can_verify_contact(peer):
+            return
+        sb=self.sessions.get(peer)
+        if sb is None:
+            return
+        now=time.monotonic()
+        self.verifications={p:v for p,v in self.verifications.items() if v[1]>now}
+        self.verify_cooldowns={p:t for p,t in self.verify_cooldowns.items() if t>now}
+        if text.strip().lower()=="/verify":
+            if peer in self.verify_cooldowns or len(self.verify_cooldowns)>=64:
+                return
+            if len(self.verifications)>=64:
+                return
+            proof=secrets.token_hex(8)
+            self.verifications[peer]=(proof,now+300,3)
+            self.verify_cooldowns[peer]=now+30
+            if not sb.send_text("Reply /verify "+proof+" within 5 minutes to add this MSN contact. Do not send passwords."):
+                self.verifications.pop(peer,None)
+            return
+        if not text.startswith("/verify "):
+            return
+        current=self.verifications.get(peer)
+        if current is None:
+            return
+        token,expires,attempts=current
+        supplied=text[len("/verify "):].strip()
+        if re.fullmatch(r"[0-9a-f]{16}",supplied) and hmac.compare_digest(supplied,token):
+            self.verifications.pop(peer,None)
+            self.verify_cooldowns[peer]=now+300
+            self.router.queue_contact_action(peer,"add",verified=True)
+            sb.send_text("MSN account control verified. Contact addition queued; use /rooms after it completes.")
+        else:
+            if attempts<=1:
+                self.verifications.pop(peer,None)
+                self.verify_cooldowns[peer]=now+300
+            else:
+                self.verifications[peer]=(token,expires,attempts-1)
+
     def _incoming(self,peer,text):
-        if text is not None and self.ns.contacts.get(peer) and self.ns.contacts[peer].eligible:
+        if text is None or not self._can_receive(peer):
+            return
+        if self.router.can_relay_contact(peer):
             self.counter+=1
             self.router.receive_msn(self.prefix+":"+str(self.counter),peer,text)
+        else:
+            self._verification(peer,text)
 
     def poll(self):
         self.ns.poll()
         if self.ns.invitations:
             peer,session,endpoint,ticket=self.ns.invitations.pop(0)
-            if self.ns.contacts.get(peer) and self.ns.contacts[peer].eligible:
+            if self._can_receive(peer):
                 try:
                     self._open(peer,endpoint,ticket,session)
                 except WireError:
                     self.router.transport_fault("msn_switchboard_invite_failed")
         for peer,sb in list(self.sessions.items()):
+            if not self._can_receive(peer):
+                self._close_peer(peer)
+                continue
             try:
                 self._incoming(peer,sb.read_text(timeout=0.01))
             except WireIdle:
@@ -464,16 +526,70 @@ class CrossTalkDriver:
                 self._close_peer(peer)
                 self.router.transport_fault("msn_switchboard_closed")
 
+    def process_contact_action(self):
+        """Claim one durable job on the notification socket's owning thread."""
+        job=self.router.claim_contact_action()
+        if job is None:
+            return False
+        peer,op,ident=job["peer"],job["operation"],job["id"]
+        if not self.ns.ready or peer==self.ns.account:
+            self.router.finish_contact_action(ident,"rejected","invalid_contact_target")
+            return True
+        def flags():
+            row=self.ns.contacts.get(peer)
+            return row.flags if row else 0
+        def change(operation,name):
+            bit=LIST_BITS[name]
+            if (operation=="ADD")==bool(flags()&bit):
+                return
+            group=0 if operation=="ADD" and name=="FL" and 0 in self.ns.groups else None
+            self.ns.modify_list(operation,name,peer,group=group)
+        try:
+            if op=="add":
+                if flags()&4:
+                    self.router.finish_contact_action(ident,"rejected","unblock_before_add")
+                    return True
+                change("ADD","FL")
+                change("ADD","AL")
+            elif op=="delete":
+                change("REM","FL")
+                change("REM","AL")
+            elif op=="block":
+                change("REM","AL")
+                change("ADD","BL")
+            elif op=="unblock":
+                change("REM","BL")
+                if flags()&1:
+                    change("ADD","AL")
+            # Publish the final authoritative flags even for no-op requests.
+            row=self.ns.contacts.get(peer,Contact(peer,peer,0))
+            self._contact(row)
+            self.router.finish_contact_action(ident,"succeeded")
+        except Rejected as exc:
+            if exc.code=="216":
+                # Real service has returned 216 after persisting mutations.
+                # Reconnect, reconcile from complete roster, do not resend.
+                self.router.finish_contact_action(ident,"unknown","server_216")
+                raise WireError("contact_mutation_requires_sync") from None
+            self.router.finish_contact_action(ident,"rejected","server_"+exc.code)
+        except (WireError,RuleError):
+            self.router.finish_contact_action(ident,"unknown","contact_mutation_interrupted")
+            raise
+        except Exception:
+            self.router.finish_contact_action(ident,"unknown","contact_worker_interrupted")
+            raise
+        return True
+
     def send_private(self,peer,body):
         row=self.ns.contacts.get(peer)
-        if not self.ns.ready or not row or not row.eligible or not row.online:
+        if not self.ns.ready or not row or not row.eligible or not row.online or not self.router.can_relay_contact(peer):
             raise DeliveryNotAttempted("msn_contact_unavailable")
         sb=self.sessions.get(peer)
         if sb is None:
             try:
                 endpoint,ticket=self.ns.switchboard(peer)
                 row=self.ns.contacts.get(peer)
-                if not row or not row.eligible or not row.online:
+                if not row or not row.eligible or not row.online or not self.router.can_relay_contact(peer):
                     raise WireError("contact_not_eligible")
                 sb=self._open(peer,endpoint,ticket)
             except (WireError,RuleError):
@@ -488,4 +604,6 @@ class CrossTalkDriver:
         for peer in list(self.sessions):
             self._close_peer(peer)
         self.ns.close()
+        self.verifications.clear()
+        self.verify_cooldowns.clear()
         self.router.disconnect_contacts()

@@ -64,3 +64,16 @@ class WebTests(unittest.TestCase):
         status,body,_=self.request("/api/history?kind=private&key=a%40example.invalid")
         self.assertEqual(status,200)
         self.assertEqual([x["body"] for x in json.loads(body)],["private <script>","reply"])
+
+
+    def test_contact_actions_are_authenticated_queued_and_not_falsely_confirmed(self):
+        body={"peer":"new@example.invalid","operation":"add"}
+        self.assertEqual(self.request("/api/contact-action",body,auth=False)[0],401)
+        self.assertEqual(self.request("/api/contact-action",body,origin="http://external.invalid")[0],401)
+        status,raw,_=self.request("/api/contact-action",body)
+        self.assertEqual(status,200)
+        self.assertEqual(json.loads(raw)["status"],"queued")
+        status,raw,_=self.request("/api/contact-actions")
+        self.assertEqual(json.loads(raw)[0]["state"],"pending")
+        self.assertEqual(self.request("/api/contact-action",body)[0],400)
+        self.assertEqual(self.request("/api/contact-action",{**body,"verified":True})[0],400)

@@ -122,7 +122,7 @@ class Router:
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")
-            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2):
+            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, 3):
                 raise RuleError("unsupported_schema")
             self.db.executescript("""
             CREATE TABLE IF NOT EXISTS rooms(
@@ -135,6 +135,19 @@ class Router:
             CREATE TABLE IF NOT EXISTS contacts(
               address TEXT PRIMARY KEY, name TEXT NOT NULL,
               eligible INTEGER NOT NULL, online INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS contact_meta(
+              address TEXT PRIMARY KEY REFERENCES contacts(address),
+              flags INTEGER NOT NULL DEFAULT 0,
+              server_online INTEGER NOT NULL DEFAULT 0,
+              policy TEXT NOT NULL CHECK(policy IN ('normal','pending','blocked','deleted')));
+            CREATE TABLE IF NOT EXISTS contact_actions(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, peer TEXT NOT NULL REFERENCES contacts(address),
+              operation TEXT NOT NULL CHECK(operation IN ('add','delete','block','unblock')),
+              source TEXT NOT NULL CHECK(source IN ('admin','verified')),
+              state TEXT NOT NULL CHECK(state IN ('pending','working','unknown','succeeded','rejected','review')),
+              created INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '');
+            CREATE UNIQUE INDEX IF NOT EXISTS one_contact_action
+              ON contact_actions(peer) WHERE state IN ('pending','working','unknown');
             CREATE TABLE IF NOT EXISTS memberships(
               id INTEGER PRIMARY KEY, account TEXT NOT NULL REFERENCES contacts(address),
               room TEXT NOT NULL REFERENCES rooms(id), after_id INTEGER NOT NULL,
@@ -180,7 +193,9 @@ class Router:
             with self.tx() as db:
                 if "retry_at" not in {col["name"] for col in db.execute("PRAGMA table_info(outbox)")}:
                     db.execute("ALTER TABLE outbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0")
-                db.execute("PRAGMA user_version=2")
+                db.execute("PRAGMA user_version=3")
+                db.execute("UPDATE contact_actions SET state='unknown',reason='interrupted' WHERE state='working'")
+                db.execute("UPDATE contact_meta SET server_online=0")
                 db.execute("UPDATE outbox SET state='unknown',body=NULL WHERE state='sending'")
                 db.execute("UPDATE contacts SET online=0")
         except BaseException:
@@ -262,36 +277,155 @@ class Router:
             self._leave(db,peer)
             self._cancel(db,"platform='msn' AND target=?",(peer,))
 
-    def register_contact(self, peer, name, *, eligible, online):
+    def _roster_contact(self,db,peer,name,eligible,online,flags=None):
+        if flags is not None:
+            if type(flags) is not int or not 0<=flags<=31:
+                raise RuleError("invalid_contact_flags")
+            prior=db.execute("SELECT policy FROM contact_meta WHERE address=?",(peer,)).fetchone()
+            # Previously accepted server FL contacts stay usable; a newly
+            # discovered reverse-only contact must prove control first.
+            policy=prior["policy"] if prior else "normal"
+            if policy=="normal" and flags & 8 and not flags & 1:
+                policy="pending"
+            self._set_contact(db,peer,name,eligible and policy=="normal",online)
+            db.execute("""INSERT INTO contact_meta(address,flags,server_online,policy) VALUES(?,?,?,?)
+                ON CONFLICT(address) DO UPDATE SET flags=excluded.flags,server_online=excluded.server_online,policy=excluded.policy""",
+                (peer,flags,int(online),policy))
+        else:
+            meta=db.execute("SELECT policy FROM contact_meta WHERE address=?",(peer,)).fetchone()
+            self._set_contact(db,peer,name,eligible and (not meta or meta["policy"]=="normal"),online)
+
+    def register_contact(self, peer, name, *, eligible, online, flags=None):
         """Only a trusted authenticated MSN roster adapter may call this."""
         peer=address(peer)
         if type(eligible) is not bool or type(online) is not bool:
             raise RuleError("invalid_contact")
         with self.tx() as db:
             self._maintain(db)
-            self._set_contact(db,peer,name,eligible,online)
+            self._roster_contact(db,peer,name,eligible,online,flags)
             self._maintain(db)
 
     def replace_roster(self,rows):
-        """An authenticated complete snapshot, never an incomplete list.
-
-        Keep historical contact rows, but revoke membership and pending sends
-        for contacts no longer present/eligible on the real service roster.
-        """
+        """Authenticated complete roster; preserve local restrictions and history."""
         snapshot={}
-        for peer,name,eligible,online in rows:
+        for row in rows:
+            if len(row) not in (4,5):
+                raise RuleError("invalid_roster_snapshot")
+            peer,name,eligible,online,*raw=row
             peer=address(peer)
             if peer in snapshot or len(snapshot)>=5000 or type(eligible) is not bool or type(online) is not bool:
                 raise RuleError("invalid_roster_snapshot")
-            snapshot[peer]=(name,eligible,online)
+            snapshot[peer]=(name,eligible,online,raw[0] if raw else None)
         with self.tx() as db:
             self._maintain(db)
             for old in db.execute("SELECT address,name FROM contacts").fetchall():
                 if old["address"] not in snapshot:
-                    self._set_contact(db,old["address"],old["name"],False,False)
-            for peer,(name,eligible,online) in snapshot.items():
-                self._set_contact(db,peer,name,eligible,online)
+                    self._roster_contact(db,old["address"],old["name"],False,False,0)
+            for peer,values in snapshot.items():
+                self._roster_contact(db,peer,*values)
             self._maintain(db)
+
+    def can_relay_contact(self,peer):
+        peer=address(peer)
+        with self.lock:
+            return bool(self.db.execute("SELECT 1 FROM contacts WHERE address=? AND eligible=1",(peer,)).fetchone())
+
+    def _can_verify(self,db,peer):
+        row=db.execute("SELECT flags,policy FROM contact_meta WHERE address=?",(peer,)).fetchone()
+        return bool(row and row["flags"] & 8 and not row["flags"] & 4
+            and row["policy"] not in ("blocked","deleted")
+            and not db.execute("SELECT 1 FROM contacts WHERE address=? AND eligible=1",(peer,)).fetchone()
+            and not db.execute("SELECT 1 FROM contact_actions WHERE peer=? AND state IN ('pending','working','unknown')",(peer,)).fetchone())
+
+    def can_verify_contact(self,peer):
+        peer=address(peer)
+        with self.lock:
+            return self._can_verify(self.db,peer)
+
+    def _contact_policy(self,db,peer,policy):
+        old=db.execute("SELECT name,eligible,online FROM contacts WHERE address=?",(peer,)).fetchone()
+        if old is None:
+            self._set_contact(db,peer,peer,False,False)
+            old=db.execute("SELECT name,eligible,online FROM contacts WHERE address=?",(peer,)).fetchone()
+        db.execute("""INSERT INTO contact_meta(address,flags,server_online,policy) VALUES(?,?,?,?)
+          ON CONFLICT(address) DO UPDATE SET policy=excluded.policy""",
+          (peer,1 if old["eligible"] else 0,old["online"],policy))
+        meta=db.execute("SELECT flags,server_online FROM contact_meta WHERE address=?",(peer,)).fetchone()
+        self._set_contact(db,peer,old["name"],bool(policy=="normal" and meta["flags"]&1 and not meta["flags"]&4),
+                          bool(meta["server_online"]))
+
+    def queue_contact_action(self,peer,operation,*,verified=False):
+        peer=address(peer)
+        if operation not in ("add","delete","block","unblock") or type(verified) is not bool:
+            raise RuleError("invalid_contact_action")
+        with self.tx() as db:
+            if verified and (operation!="add" or not self._can_verify(db,peer)):
+                raise RuleError("verification_not_allowed")
+            if db.execute("SELECT 1 FROM contact_actions WHERE peer=? AND state IN ('pending','working','unknown')",(peer,)).fetchone():
+                raise RuleError("contact_action_pending")
+            if db.execute("SELECT count(*) FROM contact_actions WHERE state IN ('pending','working','unknown')").fetchone()[0]>=100:
+                raise RuleError("contact_action_capacity")
+            meta=db.execute("SELECT flags,policy FROM contact_meta WHERE address=?",(peer,)).fetchone()
+            current=meta["policy"] if meta else "normal"
+            if operation=="add" and (current=="blocked" or meta and meta["flags"]&4):
+                raise RuleError("unblock_before_add")
+            if operation in ("delete","block"):
+                self._contact_policy(db,peer,"deleted" if operation=="delete" else "blocked")
+            elif operation=="add" and not db.execute("SELECT 1 FROM contacts WHERE address=? AND eligible=1",(peer,)).fetchone():
+                self._contact_policy(db,peer,"pending")
+            elif not db.execute("SELECT 1 FROM contacts WHERE address=?",(peer,)).fetchone():
+                raise RuleError("unknown_contact")
+            ident=db.execute("INSERT INTO contact_actions(peer,operation,source,state,created) VALUES(?,?,?,'pending',?)",
+                (peer,operation,"verified" if verified else "admin",self.now())).lastrowid
+            return ident
+
+    def claim_contact_action(self):
+        with self.tx() as db:
+            row=db.execute("SELECT * FROM contact_actions WHERE state='pending' ORDER BY id LIMIT 1").fetchone()
+            if row is None:
+                return None
+            db.execute("UPDATE contact_actions SET state='working' WHERE id=?",(row["id"],))
+            return dict(row)
+
+    def _action_matches(self,operation,flags):
+        if operation=="add":
+            return flags & 3==3 and not flags&4
+        if operation=="delete":
+            return not flags&3
+        if operation=="block":
+            return bool(flags&4 and not flags&2)
+        return not flags&4 and (not flags&1 or bool(flags&2))
+
+    def _finish_contact_action(self,db,ident,state,reason):
+        row=db.execute("SELECT * FROM contact_actions WHERE id=? AND state IN ('working','unknown')",(ident,)).fetchone()
+        if not row:
+            raise RuleError("contact_action_not_claimed")
+        if state=="succeeded":
+            meta=db.execute("SELECT flags,policy FROM contact_meta WHERE address=?",(row["peer"],)).fetchone()
+            if not meta or not self._action_matches(row["operation"],meta["flags"]):
+                state,reason="review","roster_mismatch"
+            elif row["operation"]=="add" or row["operation"]=="unblock" and meta["policy"]!="deleted":
+                self._contact_policy(db,row["peer"],"normal")
+        db.execute("UPDATE contact_actions SET state=?,reason=? WHERE id=?",(state,reason,ident))
+
+    def finish_contact_action(self,ident,state,reason=""):
+        if state not in ("succeeded","unknown","rejected","review") or not re.fullmatch(r"[a-z0-9_]{0,80}",reason):
+            raise RuleError("invalid_contact_action_state")
+        with self.tx() as db:
+            self._finish_contact_action(db,ident,state,reason)
+
+    def reconcile_contact_actions(self):
+        """Only after a complete authenticated roster; never replay unknown writes."""
+        with self.tx() as db:
+            for row in db.execute("SELECT id,peer,operation FROM contact_actions WHERE state='unknown'").fetchall():
+                meta=db.execute("SELECT flags FROM contact_meta WHERE address=?",(row["peer"],)).fetchone()
+                ok=meta and self._action_matches(row["operation"],meta["flags"])
+                self._finish_contact_action(db,row["id"],"succeeded" if ok else "review",
+                                            "" if ok else "roster_mismatch_after_reconnect")
+
+    def contact_actions(self):
+        with self.lock:
+            return [dict(row) for row in self.db.execute("SELECT * FROM contact_actions ORDER BY id DESC LIMIT 100")]
 
     def transport_fault(self,kind):
         if not isinstance(kind,str) or not re.fullmatch(r"[a-z0-9_]{1,80}",kind):
@@ -302,6 +436,7 @@ class Router:
     def disconnect_contacts(self):
         with self.tx() as db:
             db.execute("UPDATE contacts SET online=0")
+            db.execute("UPDATE contact_meta SET server_online=0")
             self._maintain(db)
 
     def _allowed(self,db,peer):
@@ -705,7 +840,9 @@ class Router:
 
     def contacts(self):
         with self.lock:
-            return [dict(x) for x in self.db.execute("""SELECT c.*,m.room FROM contacts c
+            return [dict(x) for x in self.db.execute("""SELECT c.*,m.room,coalesce(cm.flags,0) AS flags,coalesce(cm.policy,'normal') AS policy,
+              coalesce(cm.server_online,c.online) AS server_online FROM contacts c
+              LEFT JOIN contact_meta cm ON cm.address=c.address
               LEFT JOIN memberships m ON m.account=c.address AND m.through_id IS NULL ORDER BY c.address""")]
 
     def participant_history(self,peer,key,limit=20):
