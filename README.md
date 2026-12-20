@@ -8,7 +8,7 @@
 
 1. 三个专用 CrossTalk 账号已通过真实登录、名单、私聊及多人房间转发/隔离；已完成指定真实 Telegram 测试群双向互联；真实 CrossTalk 离线补发、队列重启恢复及因真实套接字中断的监督器自动重连已验收；两个真实 Telegram 群聊双向互联与隔离已通过；下一步验证长时间双 worker 运行及其它管理和集成需求。
 2. 已实现并真实验收 Web 管理 API 的联系人增删、屏蔽、解除屏蔽和 CrossTalk 账号控制证明后自动添加；管理页面视觉交互及常驻运行待验收。
-3. MSN 与 Telegram 的双端身份绑定、解除绑定及名称优先级已实现，Telegram 发起 → MSN 接受的真实双端专项验收通过，反向发起已离线测试；Minecraft 的可信服务端适配器、TGBridge 实际互联与 Console SSO/二步验证仍待完成。
+3. MSN 与 Telegram 的双端身份绑定、解除绑定及名称优先级已实现，Telegram 发起 → MSN 接受与 MSN 发起 → Telegram 接受的真实双端专项验收均通过；Minecraft 的可信服务端适配器、TGBridge 实际互联与 Console SSO/二步验证仍待完成。
 4. 验收真实断线恢复、Windows 一键安装、Debian Docker 正式部署及其余需求。
 
 ## 用途
