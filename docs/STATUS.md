@@ -1,6 +1,6 @@
 # 开发状态 / Development status
 
-本项目为从零重写的开发版本。真实 CrossTalk 三账号登录、名单、私聊收发、基础房间指令、同房间 MSN 转发与隔离已完成阶段验收；一个真实私密 Telegram 测试群的双向互联亦已通过；多群、离线与长期运行仍待实机验证。
+本项目为从零重写的开发版本。真实 CrossTalk 三账号登录、名单、私聊收发、基础房间指令、同房间 MSN 转发与隔离已完成阶段验收；一个真实私密 Telegram 测试群的双向互联亦已通过；真实 CrossTalk 离线补发、持久队列恢复与监督器自动重连亦通过；多真实群与长时间双 worker 运行仍待验证。
 
 ## 已实现、可离线测试
 - SQLite 事务房间路由、联系人参与状态、公开/加码/隐藏房间、单房间、群间隔离。
@@ -31,10 +31,10 @@
 - [真实私聊验收 #50607180732](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50607180732)
 - [跨平台验收 #50607180717](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50607180717)
 
-第七批：2026-12-20，Windows 三个专用 CrossTalk 账号联机验收通过。此前错误地将第三账号的环境变量命名为 TEST_2_ACCOUNT/TEST_2_PASSWORD；实际配置为 TEST_ACCOUNT_2/TEST_PASSWORD_2，已修正并增加回归测试。四个机器人与测试联系人方向的名单均已确认，服务器返回 216 时通过重新登录的名单确认实际持久化，而非盲目重试。两个测试联系人与机器人真实双向私聊均取得 ACK 且接收端文本完全匹配；两人加入同一房间后，实际收到另一人经机器人转发的消息，无发送者回显任务；第二联系人通过 /switch 切换房间后，未生成跨房间 MSN 任务，随后两人实际 /leave 成功。Telegram 仅验证虚拟目标的本地队列，未调用真实 API。51 项本地测试及同提交五项跨平台/Docker CI 全部通过。\n- [三账号真实验收 #50608353546](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50608353546)\n- [跨平台验收 #50608353539](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50608353539)\n\n第八批：2026-12-20，真实 Telegram 群聊与三个 CrossTalk 专用账号联机验收成功（第二次运行）。第一次已验证机器人身份及无 webhook，但未唯一识别测试群；用户随后在私密测试群发送明确指向机器人的命令与普通文字标记。只处理这条真实 Bot API 人类消息，未读取后确认旧更新、未转发其他群消息。两个 MSN 联系人实际加入与该群映射的临时房间，均收到来自真实 Telegram 的完整文字（协议 ACK 与接收端记录核对）；其中一位 MSN 联系人实际发送合成文字，真实 Telegram API 返回正确目标群与完整文本，另一 MSN 联系人也实际收到；随后两人 /leave。群聊 ID 只随合成测试消息发到该私密群，未发布至日志。54 项本地测试及同代码提交的五个跨平台/Docker CI 任务通过。此为单群短时真实联机验收，不等于生产部署。\n- [真实 Telegram ↔ CrossTalk 验收 #50614501956（第二次运行）](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50614501956/attempts/2)\n- [跨平台验收 #50614501878](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50614501878)\n\n## 尚未完成 / Not accepted
-- **真实离线状态/补发、多 Telegram 群聊隔离及持续运行验收。** 三个账号与一个真实 Telegram 群聊的双向消息链路已通过；尚不代表多真实群或完整生产常驻服务已通过。
+第七批：2026-12-20，Windows 三个专用 CrossTalk 账号联机验收通过。此前错误地将第三账号的环境变量命名为 TEST_2_ACCOUNT/TEST_2_PASSWORD；实际配置为 TEST_ACCOUNT_2/TEST_PASSWORD_2，已修正并增加回归测试。四个机器人与测试联系人方向的名单均已确认，服务器返回 216 时通过重新登录的名单确认实际持久化，而非盲目重试。两个测试联系人与机器人真实双向私聊均取得 ACK 且接收端文本完全匹配；两人加入同一房间后，实际收到另一人经机器人转发的消息，无发送者回显任务；第二联系人通过 /switch 切换房间后，未生成跨房间 MSN 任务，随后两人实际 /leave 成功。Telegram 仅验证虚拟目标的本地队列，未调用真实 API。51 项本地测试及同提交五项跨平台/Docker CI 全部通过。\n- [三账号真实验收 #50608353546](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50608353546)\n- [跨平台验收 #50608353539](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50608353539)\n\n第八批：2026-12-20，真实 Telegram 群聊与三个 CrossTalk 专用账号联机验收成功（第二次运行）。第一次已验证机器人身份及无 webhook，但未唯一识别测试群；用户随后在私密测试群发送明确指向机器人的命令与普通文字标记。只处理这条真实 Bot API 人类消息，未读取后确认旧更新、未转发其他群消息。两个 MSN 联系人实际加入与该群映射的临时房间，均收到来自真实 Telegram 的完整文字（协议 ACK 与接收端记录核对）；其中一位 MSN 联系人实际发送合成文字，真实 Telegram API 返回正确目标群与完整文本，另一 MSN 联系人也实际收到；随后两人 /leave。群聊 ID 只随合成测试消息发到该私密群，未发布至日志。54 项本地测试及同代码提交的五个跨平台/Docker CI 任务通过。此为单群短时真实联机验收，不等于生产部署。\n- [真实 Telegram ↔ CrossTalk 验收 #50614501956（第二次运行）](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50614501956/attempts/2)\n- [跨平台验收 #50614501878](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50614501878)\n\n第九批：2026-12-20，三个真实 CrossTalk 专用账号离线与恢复验收通过。联系人断开真实连接后，机器人通知状态及 SQLite 联系人状态均标为离线；发送三条实际私聊房间文本后，保留最近两条待补发，第一条仍留在历史中但发送任务过期；重复注入已知的本地事件 ID 时未生成第二条记录或发送任务（这是对稳定 ID 去重的程序级检查，不是网络全局去重证明）。机器人关闭真实会话及 SQLite 后重新登录并重开数据库，仍保留房间成员和待发记录；联系人重登上线，按顺序实际收到两条消息各一次，旧消息未发送。再次离线并等待真实墙钟过了配置的 5 秒限制后，消息送达任务过期而历史保留。最后实际中断已认证的通知服务器套接字，生产 MSN 运行监督器自动检测故障、重新认证并实际接收新私聊。无真实 Telegram API 调用；采用临时测试房间和数据库。54 项本地测试及同提交五个 Windows/Linux/Docker CI 任务通过。\n- [真实离线与恢复验收 #50615976163](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50615976163)\n- [跨平台验收 #50615976123](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50615976123)\n\n## 尚未完成 / Not accepted
+- **多 Telegram 群聊隔离与持续运行验收。** 单真实群双向通信、真实 CrossTalk 离线状态/补发、SQLite 队列恢复及 MSN 监督器自动重连已通过；尚不代表多真实群、Telegram 网络故障恢复或完整生产常驻服务已通过。
 - 联系人增删、屏蔽、解除屏蔽的 Web 操作流程和身份验证自动添加；底层已实现名单变更协议而未开放 Web 调度。MSN 协议不提供稳定的全局消息 ID；重连跨会话的重复消息不保证识别。
-- 运行监督器的真实网络故障、异常恢复、发送限速与防回环的实机验收；待发容量为 10,000 条，达到上限时记录故障，不宣称已送达。
+- Telegram worker 的真实网络故障恢复、发送限速与防回环的完整实机验收；待发容量为 10,000 条，达到上限时记录故障，不宣称已送达。
 - 现有 TGBridge API/配置兼容、MC 端身份验证、跨端绑定、Console SSO/二步验证/停用联动；Web 历史分页/搜索等完整交互。
 - Windows 一键安装及自启、正式 Linux 部署、健康监控及完整日志管理。
 - 历史永久保留指数据库不主动清理聊天记录；不等于备份保障。已开始的网络发送可能在暂停/退出时仍然完成，待发队列则会取消。

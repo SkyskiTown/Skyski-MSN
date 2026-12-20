@@ -6,7 +6,7 @@
 
 ## Next steps
 
-1. Live three-account CrossTalk login, roster, bidirectional private messages, room fanout and isolation passed; live bidirectional relay using a dedicated Telegram test group passed; verify actual offline catch-up, multi-group isolation and sustained operation.
+1. Live three-account CrossTalk login, roster, bidirectional private messages, room fanout and isolation passed; live bidirectional relay using a dedicated Telegram test group passed; real CrossTalk offline catch-up, restart persistence, and supervised reconnect after a real socket interruption also passed; verify multi-group Telegram isolation and sustained two-worker operation.
 2. Finish Web contact add/remove/block/unblock and verified automatic additions.
 3. Verify existing TGBridge integration, end-user identity binding, and Console SSO/MFA.
 4. Independently accept resilience, Windows installation and Linux deployment.
