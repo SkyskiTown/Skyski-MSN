@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+state/
+*.sqlite*
+*.db
+.env
+config.local.json

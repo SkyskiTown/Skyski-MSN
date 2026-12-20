@@ -1,0 +1,17 @@
+# Linux development deployment only — loopback, not a public control panel.
+services:
+  msn:
+    build: .
+    network_mode: host
+    environment:
+      SKYSKI_MSN_ADMIN_KEY: ${SKYSKI_MSN_ADMIN_KEY:?Set a random key of at least 32 ASCII characters}
+    volumes:
+      - msn-state:/state
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  msn-state:

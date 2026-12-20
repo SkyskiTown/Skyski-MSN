@@ -1,0 +1,53 @@
+name: Rewrite development tests
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+permissions:
+  contents: read
+jobs:
+  offline-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m compileall -q skyski_msn tests
+      - run: python -m unittest discover -s tests -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check skyski_msn/web/app.js
+  docker-dev:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --tag skyski-msn-dev .
+      - name: Test real offline admin server inside isolated container
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          docker run -d --name msn-dev --network none --read-only -e "SKYSKI_MSN_ADMIN_KEY=$key" skyski-msn-dev
+          trap 'docker logs msn-dev; docker rm -f msn-dev' EXIT
+          docker exec -e "TEST_KEY=$key" msn-dev python -c '
+          import json, os, urllib.request, time
+          req = urllib.request.Request("http://127.0.0.1:8776/api/status", headers={"Authorization":"Bearer "+os.environ["TEST_KEY"],"X-Skyski-Request":"1"})
+          for _ in range(20):
+              try:
+                  with urllib.request.urlopen(req, timeout=1) as response:
+                      result = json.load(response)
+                  assert result["crosstalk"] == "not_connected" and result["telegram"] == "not_connected"
+                  break
+              except (OSError, urllib.error.URLError):
+                  time.sleep(0.5)
+          else:
+              raise SystemExit("admin server did not become ready")
+          '

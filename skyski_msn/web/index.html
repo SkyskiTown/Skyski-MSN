@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Skyski-MSN</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script>
+</head>
+<body>
+<header><h1>Skyski-MSN</h1><button id="lock" hidden>锁定 / Lock</button></header>
+<main>
+<section id="login">
+<h2>管理员 / Administrator</h2>
+<p>本机开发管理 · Local development administration</p>
+<form id="unlock"><label>管理密钥 / Admin key<input id="key" type="password" required autocomplete="off"></label><button>登录 / Unlock</button></form>
+</section>
+<div id="workspace" hidden>
+<nav aria-label="Navigation"><button data-page="dashboard">工作台</button><button data-page="messages">消息</button><button data-page="bridge">互联</button><button data-page="settings">设置</button></nav>
+<p id="notice" role="status"></p><section id="content"></section>
+</div>
+</main>
+</body></html>

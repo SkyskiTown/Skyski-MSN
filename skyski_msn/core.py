@@ -1,0 +1,684 @@
+"""Transactional room router. No network or service login takes place here."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import hmac
+import re
+import secrets
+import sqlite3
+from pathlib import Path
+from threading import RLock
+import time
+import unicodedata
+
+ROOM_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
+MSN_RE = re.compile(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+", re.ASCII)
+MAX_MESSAGE = 16384
+MAX_PENDING = 10000
+MAX_LOG = 200
+
+
+class RuleError(ValueError):
+    """Safe, fixed rule rejection. Never include untrusted message text."""
+
+
+def address(value):
+    if not isinstance(value, str) or len(value) > 254:
+        raise RuleError("invalid_msn_address")
+    value = value.strip().lower()
+    if not MSN_RE.fullmatch(value):
+        raise RuleError("invalid_msn_address")
+    return value
+
+
+def room_key(value):
+    if not isinstance(value, str) or not ROOM_RE.fullmatch(value):
+        raise RuleError("invalid_room_id")
+    return value
+
+
+def label(value):
+    if not isinstance(value, str):
+        return "Unknown"
+    result = "".join(ch for ch in value if unicodedata.category(ch) not in
+                     ("Cc", "Cf", "Cs", "Zl", "Zp")).strip()
+    return result[:90] or "Unknown"
+
+
+def body_text(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > MAX_MESSAGE:
+        raise RuleError("invalid_text")
+    try:
+        raw = value.encode("utf-8")
+    except UnicodeError:
+        raise RuleError("invalid_text") from None
+    if len(raw) > MAX_MESSAGE or any(unicodedata.category(c) in ("Cc", "Cs")
+                                    and c not in "\t\n\r" for c in value):
+        raise RuleError("invalid_text")
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _positive(value):
+    return type(value) is int and 0 < value < 2**53
+
+
+def _group(value):
+    return type(value) is int and -2**53 < value < 0
+
+
+def _code_digest(code, salt):
+    return hashlib.pbkdf2_hmac("sha256", code.encode("utf-8"), salt, 150_000)
+
+
+def _chunks(text, size=850):
+    """Preserve UTF-8 code points; each piece fits the conservative MSN limit."""
+    parts, current, length = [], [], 0
+    for ch in text:
+        n = len(ch.encode("utf-8"))
+        if length + n > size:
+            parts.append("".join(current))
+            current, length = [], 0
+        current.append(ch)
+        length += n
+    if current:
+        parts.append("".join(current))
+    if len(parts) == 1:
+        return parts
+    return [f"[{i}/{len(parts)}] {part}" for i, part in enumerate(parts, 1)]
+
+
+@dataclass(frozen=True)
+class Dispatch:
+    id: int
+    platform: str
+    target: str
+    body: str
+
+
+class Router:
+    """One private state database; all routing and membership changes atomic."""
+
+    def __init__(self, path, *, clock=time.time):
+        self.clock = clock
+        self.lock = RLock()
+        self.path = Path(path).resolve()
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Do not store state in a shared directory on Unix.
+        import os
+        if os.name != "nt" and self.path.parent.stat().st_mode & 0o077:
+            raise PermissionError("state_directory_not_private")
+        # Hold a process-level SQLite write lock in a separate file so a
+        # second worker cannot recover another worker's in-flight messages.
+        self.owner = sqlite3.connect(self.path.with_suffix(".owner.sqlite"), timeout=0,
+                                     isolation_level=None, check_same_thread=False)
+        self.db = None
+        try:
+            self.owner.execute("BEGIN IMMEDIATE")
+            self.db = sqlite3.connect(self.path, timeout=5, isolation_level=None,
+                                      check_same_thread=False)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA foreign_keys=ON")
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=FULL")
+            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+                raise RuleError("unsupported_schema")
+            self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS rooms(
+              id TEXT PRIMARY KEY, name TEXT NOT NULL, chat INTEGER UNIQUE NOT NULL,
+              enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+              mode TEXT NOT NULL CHECK(mode IN ('public','protected','hidden')),
+              salt BLOB, codehash BLOB,
+              replay_seconds INTEGER NOT NULL DEFAULT 0,
+              replay_limit INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS contacts(
+              address TEXT PRIMARY KEY, name TEXT NOT NULL,
+              eligible INTEGER NOT NULL, online INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS memberships(
+              id INTEGER PRIMARY KEY, account TEXT NOT NULL REFERENCES contacts(address),
+              room TEXT NOT NULL REFERENCES rooms(id), after_id INTEGER NOT NULL,
+              through_id INTEGER);
+            CREATE UNIQUE INDEX IF NOT EXISTS active_member
+              ON memberships(account) WHERE through_id IS NULL;
+            CREATE INDEX IF NOT EXISTS member_room ON memberships(room,through_id);
+            CREATE TABLE IF NOT EXISTS messages(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              channel TEXT NOT NULL CHECK(channel IN ('room','private')),
+              room TEXT REFERENCES rooms(id), peer TEXT,
+              source TEXT NOT NULL, actor TEXT NOT NULL, name TEXT NOT NULL,
+              body TEXT NOT NULL, created INTEGER NOT NULL,
+              CHECK((channel='room' AND room IS NOT NULL AND peer IS NULL)
+                OR (channel='private' AND room IS NULL AND peer IS NOT NULL)));
+            CREATE INDEX IF NOT EXISTS history_room ON messages(room,id);
+            CREATE INDEX IF NOT EXISTS history_private ON messages(peer,id);
+            CREATE TABLE IF NOT EXISTS seen(
+              source TEXT NOT NULL, event TEXT NOT NULL, PRIMARY KEY(source,event));
+            CREATE TABLE IF NOT EXISTS outbox(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              message INTEGER REFERENCES messages(id), room TEXT REFERENCES rooms(id),
+              membership INTEGER REFERENCES memberships(id),
+              platform TEXT NOT NULL CHECK(platform IN ('msn','telegram')),
+              target TEXT NOT NULL, body TEXT, created INTEGER NOT NULL,
+              state TEXT NOT NULL CHECK(state IN ('pending','sending','sent','unknown','rejected','cancelled','expired')));
+            CREATE INDEX IF NOT EXISTS pending_delivery ON outbox(platform,state,id);
+            CREATE INDEX IF NOT EXISTS outbox_member ON outbox(membership,state,id);
+            CREATE TABLE IF NOT EXISTS held_identity(
+              platform TEXT NOT NULL CHECK(platform IN ('msn','telegram','minecraft')),
+              identity TEXT NOT NULL, name TEXT NOT NULL, person TEXT NOT NULL,
+              PRIMARY KEY(platform,identity), UNIQUE(person,platform));
+            CREATE TABLE IF NOT EXISTS binding_proof(
+              id TEXT PRIMARY KEY, p1 TEXT NOT NULL, i1 TEXT NOT NULL, p2 TEXT NOT NULL, i2 TEXT NOT NULL,
+              h1 TEXT NOT NULL, h2 TEXT NOT NULL, ok1 INTEGER NOT NULL DEFAULT 0, ok2 INTEGER NOT NULL DEFAULT 0,
+              expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS attempts(account TEXT PRIMARY KEY, window INTEGER NOT NULL, count INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS cursor(bot INTEGER PRIMARY KEY, offset INTEGER NOT NULL, observed INTEGER);
+            CREATE TABLE IF NOT EXISTS faults(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created INTEGER NOT NULL);
+            PRAGMA user_version=1;
+            """)
+            with self.tx() as db:
+                db.execute("UPDATE outbox SET state='unknown',body=NULL WHERE state='sending'")
+                db.execute("UPDATE contacts SET online=0")
+        except BaseException:
+            self.close()
+            raise
+
+    @contextmanager
+    def tx(self):
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self.db
+                self.db.commit()
+            except BaseException:
+                self.db.rollback()
+                raise
+
+    def close(self):
+        with self.lock:
+            if self.db is not None:
+                self.db.close()
+                self.db = None
+            if self.owner is not None:
+                self.owner.close()
+                self.owner = None
+
+    def now(self):
+        return int(self.clock())
+
+    def save_room(self, key, name, chat, mode="public", code=None, *,
+                  enabled=True, replay_seconds=0, replay_limit=0):
+        key = room_key(key)
+        if not isinstance(name, str) or not name.strip() or len(name) > 90 or not _group(chat):
+            raise RuleError("invalid_room")
+        if mode not in ("public", "protected", "hidden") or type(enabled) is not bool:
+            raise RuleError("invalid_room")
+        if (type(replay_seconds) is not int or type(replay_limit) is not int
+            or not 0 <= replay_seconds <= 604800 or not 0 <= replay_limit <= 1000
+            or bool(replay_seconds) != bool(replay_limit)):
+            raise RuleError("invalid_replay_policy")
+        with self.tx() as db:
+            prev = db.execute("SELECT * FROM rooms WHERE id=?", (key,)).fetchone()
+            if prev is not None and prev["chat"] != chat:
+                # Never attach past history or queued messages to a new group.
+                raise RuleError("room_group_immutable_create_new_room")
+            if mode == "public":
+                if code is not None:
+                    raise RuleError("public_room_has_no_code")
+                salt = digest = None
+            elif code is None:
+                if prev is None or prev["codehash"] is None:
+                    raise RuleError("join_code_required")
+                salt, digest = prev["salt"], prev["codehash"]
+            else:
+                if (not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", code)):
+                    raise RuleError("invalid_join_code")
+                salt = secrets.token_bytes(16)
+                digest = _code_digest(code, salt)
+            try:
+                db.execute("""INSERT INTO rooms VALUES(?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,
+                 mode=excluded.mode,salt=excluded.salt,codehash=excluded.codehash,
+                 replay_seconds=excluded.replay_seconds,replay_limit=excluded.replay_limit""",
+                 (key,label(name),chat,int(enabled),mode,salt,digest,replay_seconds,replay_limit))
+            except sqlite3.IntegrityError:
+                raise RuleError("group_already_mapped") from None
+            if not enabled:
+                self._cancel(db, "room=?", (key,))
+            self._maintain(db)
+
+    def register_contact(self, peer, name, *, eligible, online):
+        """Only a trusted authenticated MSN roster adapter may call this."""
+        peer = address(peer)
+        if type(eligible) is not bool or type(online) is not bool:
+            raise RuleError("invalid_contact")
+        with self.tx() as db:
+            # Apply expiry while a previously offline recipient is still
+            # marked offline, before accepting its fresh online presence.
+            self._maintain(db)
+            db.execute("""INSERT INTO contacts VALUES(?,?,?,?)
+              ON CONFLICT(address) DO UPDATE SET name=excluded.name,
+              eligible=excluded.eligible,online=excluded.online""",
+              (peer,label(name),int(eligible),int(eligible and online)))
+            if eligible:
+                self._observed_name(db,"msn",peer,name)
+            if not eligible:
+                self._leave(db,peer)
+                self._cancel(db,"platform='msn' AND target=?",(peer,))
+            self._maintain(db)
+
+    def disconnect_contacts(self):
+        with self.tx() as db:
+            db.execute("UPDATE contacts SET online=0")
+            self._maintain(db)
+
+    def _allowed(self,db,peer):
+        row=db.execute("SELECT * FROM contacts WHERE address=? AND eligible=1",(peer,)).fetchone()
+        if row is None:
+            raise RuleError("contact_not_eligible")
+        return row
+
+    def _active(self,db,peer):
+        return db.execute("""SELECT m.*,r.name,r.chat,r.enabled,r.replay_seconds,r.replay_limit
+             FROM memberships m JOIN rooms r ON m.room=r.id
+             WHERE account=? AND through_id IS NULL""",(peer,)).fetchone()
+
+    def _last(self,db):
+        return db.execute("SELECT coalesce(max(id),0) FROM messages").fetchone()[0]
+
+    def _cancel(self,db,where,params):
+        db.execute("UPDATE outbox SET state='cancelled',body=NULL WHERE state='pending' AND "+where,params)
+
+    def _leave(self,db,peer):
+        old=self._active(db,peer)
+        if old:
+            db.execute("UPDATE memberships SET through_id=? WHERE id=?",
+                      (self._last(db),old["id"]))
+            self._cancel(db,"membership=?",(old["id"],))
+            return old["room"]
+        return None
+
+    def _join(self,db,peer,key,code,*,switch=False):
+        self._allowed(db,peer)
+        try:
+            room_key(key)
+        except RuleError:
+            return "Room unavailable."
+        row=db.execute("SELECT * FROM rooms WHERE id=? AND enabled=1",(key,)).fetchone()
+        if row is None or row["mode"] != "public":
+            now=self.now()
+            prev=db.execute("SELECT * FROM attempts WHERE account=?",(peer,)).fetchone()
+            if prev is None or now < prev["window"] or now-prev["window"]>=60:
+                count,window=1,now
+            else:
+                count,window=prev["count"]+1,prev["window"]
+            db.execute("INSERT INTO attempts VALUES(?,?,?) ON CONFLICT(account) DO UPDATE SET window=excluded.window,count=excluded.count",
+                       (peer,window,min(count,100)))
+            if count>5:
+                return "Too many attempts. Try again later."
+            if (row is None or not isinstance(code,str) or len(code)>64
+                or not hmac.compare_digest(row["codehash"],_code_digest(code,row["salt"]))):
+                return "Room unavailable or invalid join code."
+        elif code is not None:
+            return "Public rooms do not need a join code."
+        old=self._active(db,peer)
+        if old and old["room"]==key:
+            return f"Already joined {key}."
+        if old and not switch:
+            return "Already in another room. Use /switch."
+        if old:
+            self._leave(db,peer)
+        db.execute("INSERT INTO memberships(account,room,after_id) VALUES(?,?,?)",
+                   (peer,key,self._last(db)))
+        return f"Joined {key}. Messages sent in this room are recorded and relayed."
+
+    def _new_message(self,db,channel,room,peer,source,actor,name,text):
+        return db.execute("""INSERT INTO messages(channel,room,peer,source,actor,name,body,created)
+                           VALUES(?,?,?,?,?,?,?,?)""",
+                          (channel,room,peer,source,actor,label(name),text,self.now())).lastrowid
+
+    def _fault(self,db,kind):
+        db.execute("INSERT INTO faults(kind,created) VALUES(?,?)",(kind,self.now()))
+        db.execute("DELETE FROM faults WHERE id NOT IN (SELECT id FROM faults ORDER BY id DESC LIMIT ?)",(MAX_LOG,))
+
+    def _enqueue(self,db,platform,target,text,*,message=None,room=None,membership=None):
+        pieces=_chunks(text,850 if platform=="msn" else 3500)
+        n=db.execute("SELECT count(*) FROM outbox WHERE state IN ('pending','sending')").fetchone()[0]
+        if n+len(pieces)>MAX_PENDING:
+            self._fault(db,"queue_capacity")
+            return False
+        for piece in pieces:
+            db.execute("""INSERT INTO outbox(message,room,membership,platform,target,body,created,state)
+                       VALUES(?,?,?,?,?,?,?,'pending')""",
+                       (message,room,membership,platform,str(target),piece,self.now()))
+        return True
+
+    def _to_msn(self,db,msg,key,rendered,exclude=None):
+        for m in db.execute("""SELECT m.id,m.account,c.online,r.replay_limit FROM memberships m
+                   JOIN contacts c ON m.account=c.address JOIN rooms r ON m.room=r.id
+                   WHERE m.room=? AND through_id IS NULL AND c.eligible=1""",(key,)).fetchall():
+            if m["account"]==exclude or not (m["online"] or m["replay_limit"]):
+                continue
+            self._enqueue(db,"msn",m["account"],rendered,message=msg,room=key,membership=m["id"])
+        self._maintain(db)
+
+    def _project(self,db,msg,room,source,actor,name,text):
+        rendered=f"[{source.upper()}] {label(name)}: {text}"
+        if source=="msn":
+            self._enqueue(db,"telegram",room["chat"],rendered,message=msg,room=room["room"])
+        self._to_msn(db,msg,room["room"],rendered,exclude=actor if source=="msn" else None)
+
+    def _seen(self,db,source,event):
+        if not isinstance(event,str) or not event or len(event)>180:
+            raise RuleError("invalid_event_id")
+        return not db.execute("INSERT OR IGNORE INTO seen VALUES(?,?)",(source,event)).rowcount
+
+    def _private(self,db,peer,name,text):
+        self._new_message(db,"private",None,peer,"msn",peer,name,text)
+
+    def _history(self,db,peer,key,limit):
+        if key=="private":
+            rows=db.execute("SELECT * FROM messages WHERE channel='private' AND peer=? ORDER BY id DESC LIMIT ?",
+                            (peer,limit)).fetchall()
+        else:
+            rows=db.execute("""SELECT x.* FROM messages x WHERE x.channel='room' AND x.room=? AND
+              EXISTS(SELECT 1 FROM memberships m WHERE m.account=? AND m.room=x.room
+               AND x.id>m.after_id AND (m.through_id IS NULL OR x.id<=m.through_id))
+              ORDER BY x.id DESC LIMIT ?""",(key,peer,limit)).fetchall()
+        return list(reversed(rows))
+
+    def _command(self,db,peer,name,text):
+        command, _, rest=text.partition(" ")
+        command=command.lower()
+        if command=="/private":
+            if not rest.strip():
+                return "Usage: /private <message>"
+            self._private(db,peer,name,rest)
+            return "Private message saved for the administrator; not relayed."
+        if command=="/rooms":
+            rows=db.execute("SELECT id,name,mode FROM rooms WHERE enabled=1 AND mode!='hidden' ORDER BY id LIMIT 100").fetchall()
+            return "Rooms:\n"+"\n".join(f"{r['id']} — {r['name']}"+(" [code required]" if r["mode"]=="protected" else "") for r in rows)
+        if command in ("/join","/switch"):
+            args=rest.split()
+            if len(args) not in (1,2):
+                return f"Usage: {command} <room> [code]"
+            return self._join(db,peer,args[0],args[1] if len(args)==2 else None,switch=command=="/switch")
+        if command=="/leave" and not rest.strip():
+            room=self._leave(db,peer)
+            return f"Left {room}." if room else "Not in a room."
+        if command=="/status" and not rest.strip():
+            active=self._active(db,peer)
+            return f"Room: {active['room']}"+("" if active["enabled"] else " (paused)") if active else "Not in a room."
+        if command=="/history":
+            args=rest.split()
+            active=self._active(db,peer)
+            if len(args)>2:
+                return "Usage: /history [room|private] [1-10]"
+            key=args[0] if args else active["room"] if active else "private"
+            try:
+                n=int(args[1]) if len(args)==2 else 5
+                if not 1<=n<=10 or (key!="private" and not ROOM_RE.fullmatch(key)):
+                    raise ValueError()
+            except ValueError:
+                return "Usage: /history [room|private] [1-10]"
+            rows=self._history(db,peer,key,n)
+            # A hidden room name is not echoed to someone with no participation.
+            if not rows:
+                return "No accessible messages."
+            return "\n".join(f"[{r['source'].upper()}] {r['name']}: {r['body']}" for r in rows)
+        if command=="/bind":
+            return "Identity verification is not enabled in this development version."
+        return ("/rooms, /join <room> [code], /switch <room> [code], /leave, "
+                "/status, /history [room|private] [1-10], /private <message>, /help. "
+                "Room and private messages are recorded. Unneeded credentials must not be sent to the bot.")
+
+    def receive_msn(self,event,peer,text):
+        peer=address(peer)
+        text=body_text(text)
+        with self.tx() as db:
+            contact=self._allowed(db,peer)
+            if self._seen(db,"msn",event):
+                return "duplicate"
+            if text.lstrip().startswith("/"):
+                reply=self._command(db,peer,contact["name"],text.strip())
+                self._enqueue(db,"msn",peer,reply)
+                return "control"
+            room=self._active(db,peer)
+            if room is None:
+                self._private(db,peer,contact["name"],text)
+                return "private"
+            if not room["enabled"]:
+                self._private(db,peer,contact["name"],text)
+                self._enqueue(db,"msn",peer,"Room paused. Message recorded privately, not relayed.")
+                return "paused"
+            name=self._observed_name(db,"msn",peer,contact["name"])
+            msg=self._new_message(db,"room",room["room"],None,"msn",peer,name,text)
+            self._project(db,msg,room,"msn",peer,name,text)
+            return "room"
+
+    def receive_telegram(self,*,bot,update,chat=None,message=None,actor=None,
+                         name="",text=None,trusted_bridge=False):
+        """Adapter passes only authenticated normal group messages; cursor and
+        event/delivery changes commit in one transaction, even on ignored input."""
+        if not _positive(bot) or type(update) is not int or not 0<=update<2**53-1:
+            raise RuleError("invalid_update")
+        with self.tx() as db:
+            cursor=db.execute("SELECT offset FROM cursor WHERE bot=?",(bot,)).fetchone()
+            if cursor is not None and update<cursor["offset"]:
+                return "duplicate"
+            result="ignored"
+            room=db.execute("SELECT id AS room,* FROM rooms WHERE chat=? AND enabled=1",(chat,)).fetchone() if _group(chat) else None
+            if room is not None and _positive(message) and _positive(actor) and actor!=bot:
+                try:
+                    text=body_text(text)
+                except RuleError:
+                    text=None
+                if text and not text.lstrip().startswith("/") and not self._seen(db,f"telegram:{bot}",f"{chat}:{message}"):
+                    # Trusted TGBridge bot is a relay, not proof of any MC player's identity.
+                    source="minecraft-relay" if trusted_bridge else "telegram"
+                    if not trusted_bridge:
+                        name=self._observed_name(db,"telegram",str(actor),name)
+                    msg=self._new_message(db,"room",room["room"],None,source,str(actor),name,text)
+                    self._project(db,msg,room,source,str(actor),name,text)
+                    result="room"
+            db.execute("""INSERT INTO cursor VALUES(?,?,?) ON CONFLICT(bot) DO UPDATE SET
+                          offset=max(offset,excluded.offset),observed=excluded.observed""",(bot,update+1,self.now()))
+            return result
+
+    def cursor_plan(self,bot):
+        with self.lock:
+            row=self.db.execute("SELECT * FROM cursor WHERE bot=?",(bot,)).fetchone()
+            if row is None or row["observed"] is None:
+                return 0
+            # Stop before acknowledgement with a stale positive offset. A
+            # random new update ID may be below the old offset after long idle.
+            if self.now()<row["observed"] or self.now()-row["observed"]>=48*3600:
+                raise RuleError("telegram_cursor_review")
+            return row["offset"]
+
+    def rotate_empty_cursor(self,bot):
+        """After a confirmed non-destructive empty probe past retention."""
+        with self.tx() as db:
+            row=db.execute("SELECT * FROM cursor WHERE bot=?",(bot,)).fetchone()
+            if row is None or row["observed"] is None or self.now()-row["observed"]<48*3600:
+                raise RuleError("cursor_not_expired")
+            db.execute("UPDATE cursor SET offset=0,observed=NULL WHERE bot=?",(bot,))
+
+    def admin_reply(self,peer,text):
+        peer=address(peer)
+        text=body_text(text)
+        with self.tx() as db:
+            self._allowed(db,peer)
+            # Persist actual admin text independently of room membership.
+            msg=self._new_message(db,"private",None,peer,"admin","admin","Administrator",text)
+            if not self._enqueue(db,"msn",peer,text,message=msg):
+                raise RuleError("queue_capacity")
+            return msg
+
+    def _maintain(self,db):
+        now=self.now()
+        db.execute("""UPDATE outbox SET state='expired',body=NULL
+          WHERE state='pending' AND membership IS NOT NULL AND
+           (created>? OR created+(SELECT replay_seconds FROM rooms WHERE id=outbox.room)<=?)
+          AND EXISTS(SELECT 1 FROM memberships m JOIN contacts c ON c.address=m.account
+                     WHERE m.id=outbox.membership AND c.online=0)""",(now,now))
+        # Cap offline queue by *messages*, retaining all chunks of the most
+        # recent configured messages and dropping complete older messages.
+        db.execute("""UPDATE outbox SET state='expired',body=NULL WHERE state='pending'
+              AND membership IS NOT NULL AND EXISTS(
+                SELECT 1 FROM memberships m JOIN contacts c ON c.address=m.account
+                  JOIN rooms r ON r.id=m.room WHERE m.id=outbox.membership AND c.online=0
+                  AND (SELECT count(DISTINCT o.message) FROM outbox o
+                    WHERE o.membership=m.id AND o.state='pending' AND o.message>outbox.message)>=r.replay_limit)""")
+        # Never preserve a pending room recipient after leave/block/disable.
+        self._cancel(db,"membership IS NOT NULL AND NOT EXISTS(SELECT 1 FROM memberships m JOIN contacts c ON c.address=m.account WHERE m.id=outbox.membership AND m.through_id IS NULL AND c.eligible=1)",())
+        self._cancel(db,"room IS NOT NULL AND room IN (SELECT id FROM rooms WHERE enabled=0)",())
+
+    def claim(self,platform):
+        if platform not in ("telegram","msn"):
+            raise RuleError("invalid_transport")
+        with self.tx() as db:
+            self._maintain(db)
+            if platform=="msn":
+                where="""AND EXISTS(SELECT 1 FROM contacts c WHERE c.address=outbox.target AND c.eligible=1 AND c.online=1)"""
+            else:
+                where="""AND EXISTS(SELECT 1 FROM rooms r WHERE r.id=outbox.room AND r.enabled=1 AND cast(r.chat AS TEXT)=outbox.target)"""
+            row=db.execute("SELECT * FROM outbox WHERE platform=? AND state='pending' "+where+" ORDER BY id LIMIT 1",(platform,)).fetchone()
+            if not row:
+                return None
+            db.execute("UPDATE outbox SET state='sending',body=NULL WHERE id=?",(row["id"],))
+            return Dispatch(row["id"],platform,row["target"],row["body"])
+
+    def finish(self,ident,state):
+        if state not in ("sent","unknown","rejected"):
+            raise RuleError("invalid_delivery_result")
+        with self.tx() as db:
+            db.execute("UPDATE outbox SET state=? WHERE id=? AND state='sending'",(state,ident))
+
+    def _identity(self,platform,identity):
+        if platform=="msn":
+            return platform,address(identity)
+        if platform=="telegram":
+            if not isinstance(identity,str) or not identity.isascii() or not identity.isdigit() or not _positive(int(identity)):
+                raise RuleError("invalid_identity")
+            return platform,str(int(identity))
+        if platform=="minecraft":
+            # Minecraft UUID, never an unverified player-name string.
+            import uuid
+            try:
+                value=str(uuid.UUID(identity))
+            except (ValueError,TypeError,AttributeError):
+                raise RuleError("invalid_identity") from None
+            return platform,value
+        raise RuleError("invalid_identity")
+
+    def _observed_name(self,db,platform,identity,name):
+        platform,identity=self._identity(platform,identity)
+        db.execute("""INSERT INTO held_identity VALUES(?,?,?,?)
+           ON CONFLICT(platform,identity) DO UPDATE SET name=excluded.name""",
+           (platform,identity,label(name),secrets.token_hex(16)))
+        return db.execute("""SELECT h.name FROM held_identity h WHERE h.person=
+           (SELECT person FROM held_identity WHERE platform=? AND identity=?)
+           ORDER BY CASE h.platform WHEN 'minecraft' THEN 0 WHEN 'telegram' THEN 1 ELSE 2 END LIMIT 1""",
+            (platform,identity)).fetchone()[0]
+
+    def observe_identity(self,platform,identity,name):
+        """Trusted adapter API only; names never authenticate identities."""
+        with self.tx() as db:
+            return self._observed_name(db,platform,identity,name)
+
+    def issue_binding(self,first,second,ttl=600):
+        """Admin-only core API: both already-observed identities must prove
+        possession independently. Proofs are returned once, never logged."""
+        p1,i1=self._identity(*first)
+        p2,i2=self._identity(*second)
+        if p1==p2 or type(ttl) is not int or not 60<=ttl<=900:
+            raise RuleError("invalid_binding")
+        secret1,secret2=secrets.token_urlsafe(24),secrets.token_urlsafe(24)
+        ident=secrets.token_hex(12)
+        with self.tx() as db:
+            for p,i in ((p1,i1),(p2,i2)):
+                if not db.execute("SELECT 1 FROM held_identity WHERE platform=? AND identity=?",(p,i)).fetchone():
+                    raise RuleError("unobserved_identity")
+            db.execute("DELETE FROM binding_proof WHERE used=1 OR expires<?",(self.now(),))
+            if db.execute("SELECT count(*) FROM binding_proof").fetchone()[0]>=100:
+                raise RuleError("binding_capacity")
+            db.execute("INSERT INTO binding_proof(id,p1,i1,p2,i2,h1,h2,expires) VALUES(?,?,?,?,?,?,?,?)",
+                       (ident,p1,i1,p2,i2,hashlib.sha256(secret1.encode()).hexdigest(),
+                        hashlib.sha256(secret2.encode()).hexdigest(),self.now()+ttl))
+        return ident,secret1,secret2
+
+    def redeem_binding(self,platform,identity,ident,proof):
+        """Caller MUST be a verified transport, not a claimed browser ID."""
+        p,i=self._identity(platform,identity)
+        if not isinstance(proof,str) or len(proof)>100 or not isinstance(ident,str):
+            raise RuleError("invalid_proof")
+        dig=hashlib.sha256(proof.encode()).hexdigest()
+        with self.tx() as db:
+            row=db.execute("SELECT * FROM binding_proof WHERE id=? AND used=0 AND expires>=?",
+                           (ident,self.now())).fetchone()
+            if row is None:
+                raise RuleError("invalid_proof")
+            if (p,i)==(row["p1"],row["i1"]) and not row["ok1"] and hmac.compare_digest(dig,row["h1"]):
+                db.execute("UPDATE binding_proof SET ok1=1 WHERE id=?",(ident,))
+            elif (p,i)==(row["p2"],row["i2"]) and not row["ok2"] and hmac.compare_digest(dig,row["h2"]):
+                db.execute("UPDATE binding_proof SET ok2=1 WHERE id=?",(ident,))
+            else:
+                raise RuleError("invalid_proof")
+            row=db.execute("SELECT * FROM binding_proof WHERE id=?",(ident,)).fetchone()
+            if not (row["ok1"] and row["ok2"]):
+                return "waiting"
+            a=db.execute("SELECT person FROM held_identity WHERE platform=? AND identity=?",(row["p1"],row["i1"])).fetchone()[0]
+            b=db.execute("SELECT person FROM held_identity WHERE platform=? AND identity=?",(row["p2"],row["i2"])).fetchone()[0]
+            if a!=b:
+                overlap=db.execute("""SELECT 1 FROM held_identity a JOIN held_identity b ON a.platform=b.platform
+                             WHERE a.person=? AND b.person=?""",(a,b)).fetchone()
+                if overlap:
+                    db.execute("UPDATE binding_proof SET used=1 WHERE id=?",(ident,))
+                    return "conflict"
+                db.execute("UPDATE held_identity SET person=? WHERE person=?",(a,b))
+            db.execute("UPDATE binding_proof SET used=1 WHERE id=?",(ident,))
+            return "bound"
+
+    def identities(self):
+        with self.lock:
+            return [dict(x) for x in self.db.execute("SELECT platform,identity,name,person FROM held_identity ORDER BY person,platform")]
+
+    def rooms(self):
+        with self.lock:
+            return [dict(x) for x in self.db.execute("""SELECT id,name,chat,enabled,mode,replay_seconds,replay_limit,
+             (SELECT count(*) FROM memberships WHERE room=rooms.id AND through_id IS NULL) AS members
+             FROM rooms ORDER BY id""")]
+
+    def contacts(self):
+        with self.lock:
+            return [dict(x) for x in self.db.execute("""SELECT c.*,m.room FROM contacts c
+              LEFT JOIN memberships m ON m.account=c.address AND m.through_id IS NULL ORDER BY c.address""")]
+
+    def participant_history(self,peer,key,limit=20):
+        # Only the authenticated MSN adapter should call the participant API.
+        peer=address(peer)
+        if type(limit) is not int or not 1<=limit<=100:
+            raise RuleError("invalid_history_limit")
+        with self.lock:
+            self._allowed(self.db,peer)
+            return [dict(x) for x in self._history(self.db,peer,key,limit)]
+
+    def admin_history(self,kind,key,limit=50):
+        if type(limit) is not int or not 1<=limit<=100:
+            raise RuleError("invalid_history_limit")
+        if kind not in ("room","private"):
+            raise RuleError("invalid_history_type")
+        field="room" if kind=="room" else "peer"
+        with self.lock:
+            return [dict(r) for r in reversed(self.db.execute(
+              f"SELECT * FROM messages WHERE channel=? AND {field}=? ORDER BY id DESC LIMIT ?",
+              (kind,key,limit)).fetchall())]
+
+    def status(self):
+        with self.lock:
+            counts={r["state"]:r["total"] for r in self.db.execute("SELECT state,count(*) AS total FROM outbox GROUP BY state")}
+            return {"rooms":self.db.execute("SELECT count(*) FROM rooms").fetchone()[0],
+                    "contacts":self.db.execute("SELECT count(*) FROM contacts").fetchone()[0],
+                    "deliveries":counts,
+                    "faults":[dict(r) for r in self.db.execute("SELECT kind,created FROM faults ORDER BY id DESC LIMIT 20")]}

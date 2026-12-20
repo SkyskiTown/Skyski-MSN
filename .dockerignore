@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!skyski_msn/
+!skyski_msn/**
+**/__pycache__/
+**/*.pyc
