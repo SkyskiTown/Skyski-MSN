@@ -53,6 +53,9 @@ class EndpointPolicy:
         # Windows real Dispatch XFR NS returned port 1864 for the xyz
         # service on 2026-12-20. Restrict it to the same trusted IP/host set.
         self.allowed_ports=frozenset((1863,1864) if profile=="xyz" else (1863,))
+        # Real XFR SB on xyz returned port 1865 on 2026-12-20.
+        # Permit it only for Switchboard, on the same verified public IPs.
+        self.switchboard_ports=self.allowed_ports | ({1865} if profile=="xyz" else set())
         self.resolve,self.connect=resolve,connect
         try:
             self.extra=frozenset(str(ipaddress.IPv4Address(ip)) for ip in approved_ips)
@@ -73,13 +76,14 @@ class EndpointPolicy:
         self.ips=frozenset(ips)
         return self.host+":1863"
 
-    def open(self,endpoint):
+    def open(self,endpoint,*,switchboard=False):
         if self.ips is None:
             raise WireError("endpoint_not_initialized")
         if not isinstance(endpoint,str) or endpoint.count(":")!=1:
             raise WireError("untrusted_legacy_endpoint")
         host,port=endpoint.rsplit(":",1)
-        if not re.fullmatch(r"[0-9]{1,5}",port) or int(port) not in self.allowed_ports:
+        allowed=self.switchboard_ports if switchboard else self.allowed_ports
+        if not re.fullmatch(r"[0-9]{1,5}",port) or int(port) not in allowed:
             raise EndpointRejected("untrusted_legacy_port",host,port)
         if host.lower()==self.host:
             candidates=sorted(self.ips)[:3]
@@ -425,7 +429,7 @@ class CrossTalkDriver:
         self._close_peer(peer)
         if len(self.sessions)>=MAX_SESSIONS:
             raise WireError("switchboard_capacity")
-        sb=PrivateSwitchboard(self.ns.endpoints.open(endpoint),self.ns.account,peer)
+        sb=PrivateSwitchboard(self.ns.endpoints.open(endpoint,switchboard=True),self.ns.account,peer)
         try:
             if session is None:
                 sb.open_outbound(ticket)

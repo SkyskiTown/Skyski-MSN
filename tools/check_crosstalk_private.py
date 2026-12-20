@@ -55,9 +55,9 @@ class TracedEndpoints(EndpointPolicy):
         super().__init__("xyz")
         self.trace = deque(maxlen=28)
 
-    def open(self, endpoint):
+    def open(self, endpoint, *, switchboard=False):
         try:
-            wire = super().open(endpoint)
+            wire = super().open(endpoint, switchboard=switchboard)
         except EndpointRejected as exc:
             # Public service redirect metadata only; never log unknown host strings.
             self.trace.append("endpoint:" + str(exc) + ":" + exc.public_port)

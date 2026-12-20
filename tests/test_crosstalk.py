@@ -32,7 +32,7 @@ class ScriptedEndpoints:
         self.policy=EndpointPolicy(resolve=lambda *args:[(None,None,None,None,(IP,1863))],connect=self.connect)
 
     def connect(self,endpoint,timeout):
-        self.test.assertIn(endpoint,((IP,1863),(IP,1864)))
+        self.test.assertIn(endpoint,((IP,1863),(IP,1864),(IP,1865)))
         self.endpoints.append(endpoint)
         script=self.scripts.pop(0)
         client,server=socket.socketpair()
@@ -312,7 +312,7 @@ class TestCrossTalk(unittest.TestCase):
             wire.send("NLN","NLN",PEER,"Peer",0)
             xfr=wire.read()
             self.assertEqual(xfr.args[1:],("SB",))
-            wire.send("XFR",xfr.args[0],"SB",IP+":1863","CKI","outbound-ticket")
+            wire.send("XFR",xfr.args[0],"SB",IP+":1865","CKI","outbound-ticket")
             release.wait(10)
         def sb(wire):
             usr=wire.read();self.assertEqual(usr.args,("1",BOT,"outbound-ticket"))
@@ -391,6 +391,8 @@ class TestCrossTalk(unittest.TestCase):
         policy=EndpointPolicy(resolve=lambda *_:[(None,None,None,None,(IP,1863))],
                               connect=lambda *_args,**_kwargs:self.fail("must never connect"))
         policy.initialize()
+        with self.assertRaises(WireError):
+            policy.open("1.1.1.1:1865",switchboard=True)
         for endpoint in ("127.0.0.1:1863","other.invalid:1863","1.1.1.1:1863","1.1.1.1:1864",IP+":443"):
             with self.assertRaises(WireError):
                 policy.open(endpoint)

@@ -23,8 +23,12 @@
 - 登录验收：[GitHub Actions #50586625291](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50586625291)
 - 跨平台验收：[GitHub Actions #50586625266](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50586625266)
 
+第五批：实际双账号登录与互相添加联系人成功，重新登录后双方非空名单（各 1 人）及在线状态已验证。第一次反向 ADD 返回 216，但第二次重登确认双方实际名单均有 FL/AL/RL，不能将第一次响应视为添加失败或盲目重试。真实私聊第一次尝试被本地安全策略拒绝，实际 XFR SB 返回端口 1865；已限定为可信 IP 上的 Switchboard 专用端口，仍需继续实测消息。第三个账号的两项 Secrets 尚未在工作流中提供，未进行多人联机验收。
+- [首次验证 #50606826376](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50606826376)
+- [名单与在线状态验证 #50607029898](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50607029898)
+
 ## 尚未完成 / Not accepted
-- **真实非空 CrossTalk 名单、联系人状态、真实私聊收发和 Telegram 群组双向联机验收。** 当前实际专用账号的登录和空名单同步通过，不能将其扩展为整条消息链路验收。
+- **真实私聊收发和 Telegram 群组双向联机验收。** 已验证两个专用账号真实登录、非空联系人名单及在线状态；尚不代表整条消息链路通过。
 - 联系人增删、屏蔽、解除屏蔽的 Web 操作流程和身份验证自动添加；底层已实现名单变更协议而未开放 Web 调度。MSN 协议不提供稳定的全局消息 ID；重连跨会话的重复消息不保证识别。
 - 运行监督器的真实网络故障、异常恢复、发送限速与防回环的实机验收；待发容量为 10,000 条，达到上限时记录故障，不宣称已送达。
 - 现有 TGBridge API/配置兼容、MC 端身份验证、跨端绑定、Console SSO/二步验证/停用联动；Web 历史分页/搜索等完整交互。
