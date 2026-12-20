@@ -60,7 +60,7 @@ The login check actually signs in and sets presence but sends no chat. The live 
 
 ### Contact management
 
-In live mode, the local administration UI supports viewing contacts and presence, adding, removing, blocking and unblocking. Completion requires confirmation against a full server roster. After adding the robot, a reverse-only applicant can send `/verify` in a private conversation, then return the short-lived random verification code in that same conversation. Normal private messaging and room access become available only after account control and persisted roster changes are confirmed. Administrator-deleted or blocked contacts cannot bypass restrictions using this flow. No account password is requested; this is not Telegram or Minecraft identity binding.
+In live mode, the local administration UI supports viewing contacts and presence, adding, removing, blocking and unblocking. Completion requires confirmation against a full server roster. After adding the robot, a reverse-only applicant can send `/verify` in a private conversation, then send `/verify CODE` in that same conversation within five minutes. Normal private messaging and room access become available only after account control and persisted roster changes are confirmed. Administrator-deleted or blocked contacts cannot bypass restrictions using this flow. No account password is requested; this is not Telegram or Minecraft identity binding.
 
 See [protocol design and verification limits](docs/PROTOCOL.md).
 
