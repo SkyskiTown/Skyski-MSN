@@ -82,6 +82,9 @@ class TestPassport(unittest.TestCase):
             "from-PP='t=fixture&p=fixture'",
             "da-status=success,from-PP=t=fixture&p=fixture",
             "Passport1.4,da-status=success,from-PP='t=fixture&p=fixture'",
+            '"Passport1.4 da-status=success,from-PP=\'t=fixture&p=fixture\'"',
+            '"Passport1.4": da-status = success, from-PP = "t=fixture&p=fixture"',
+            "Passport 1.4 da-status=success,tname=auth,tname=profile,from-PP=t=fixture&p=fixture",
             'Passport1.4 da-status=success,from-PP="t=fixture&p=fixture"',
         ):
             with self.subTest(header=header):
@@ -100,6 +103,14 @@ class TestPassport(unittest.TestCase):
                     return (200,[("Authentication-Info",header)]) if headers else (200,[("PassportURLs","DALogin=pp.login.ugnet.xyz/login")])
                 with self.assertRaises(WireError):
                     Passport(request=req).ticket(BOT,"fixture","lc=1033")
+
+    def test_schema_diagnostic_never_prints_unknown_prefix_or_opaque_ticket(self):
+        from skyski_msn.passport import auth_fields,PassportResponseError
+        with self.assertRaises(PassportResponseError) as caught:
+            auth_fields("PRIVATEIDENTITY x from-PP='t=VERYSECRET'")
+        self.assertNotIn("privateidentity",caught.exception.safe_description.lower())
+        self.assertNotIn("verysecret",caught.exception.safe_description.lower())
+        self.assertIn("from-pp",caught.exception.safe_description)
 
     def test_real_discovered_login_host_uses_distinct_tls_connection(self):
         from skyski_msn.passport import Passport

@@ -56,6 +56,56 @@ def fields(value, *, prefix=False):
     return result
 
 
+class PassportResponseError(WireError):
+    def __init__(self,reason,value):
+        super().__init__(reason)
+        # Only recognizable protocol names and punctuation before the first
+        # equals sign. No literal unknown text, user names or token values.
+        value=value.lstrip() if isinstance(value,str) else ""
+        first=value.split("=",1)[0][:80]
+        known=re.compile(r"passport\s*1\.4|da-status|from-pp|tname|ru",re.I)
+        parts=[]
+        last=0
+        for match in known.finditer(first):
+            parts.append(re.sub(r"[A-Za-z0-9]+","?",first[last:match.start()]))
+            parts.append(match.group(0).lower())
+            last=match.end()
+        parts.append(re.sub(r"[A-Za-z0-9]+","?",first[last:]))
+        shape=re.sub(r"[^a-z0-9?. ,:;_/'\"=-]","?", "".join(parts).lower())
+        self.safe_description=("prefix="+shape+"; fields="+",".join(
+            key for key in ("da-status","from-pp","tname","ru")
+            if re.search(r"(?i)(?:^|[,; \'\"])"+key+r"['\"]?\s*=",value)))
+
+
+def auth_fields(value):
+    """Authentication-Info from the pinned TLS endpoint, never a raw ticket."""
+    try:
+        if not isinstance(value,str) or not 1<=len(value)<=8192 or any(ord(c)<32 or ord(c)>126 for c in value):
+            raise WireError("passport_bad_header")
+        raw=value.strip()
+        # Quoted entire authentication-info and explicitly quoted Passport
+        # scheme are historical compatibility variants. Do not accept an
+        # unrelated authorization scheme or infer a ticket from arbitrary data.
+        if raw[0] in ("'",'"') and raw[-1]==raw[0] and re.match(
+                r"""(?i)^['"](?:passport[ ]*1\.4(?=[ ,:]|da-status|from-pp)|da-status[ ]*=|from-pp[ ]*=)""",raw):
+            raw=raw[1:-1].strip()
+        m=re.match(r"""(?i)^['"]?passport[ ]*1\.4['"]?(?:[ ,:]+|(?=da-status[ ]*=|from-pp[ ]*=))""",raw)
+        if m:
+            raw=raw[m.end():].strip()
+        result={}
+        for part in raw.split(","):
+            match=re.fullmatch(r"""\s*(['"]?)([A-Za-z][A-Za-z0-9-]{0,31})\1\s*=\s*([!-~]{1,3000})\s*""",part)
+            if not match:
+                raise WireError("passport_bad_scheme")
+            key,val=match.group(2).lower(),match.group(3)
+            if key in result and key!="tname":
+                raise WireError("passport_duplicate_field")
+            result[key]=val
+        return result
+    except WireError as exc:
+        raise PassportResponseError(str(exc),value) from None
+
+
 class Passport:
     def __init__(self,profile="xyz",*,request=None):
         if profile not in PROFILES:
@@ -140,22 +190,22 @@ class Passport:
                 continue
             if status!=200 or "authentication-info" not in headers:
                 raise WireError("passport_login_failed")
-            data=fields(headers["authentication-info"],prefix=True)
+            data=auth_fields(headers["authentication-info"])
             status=data.get("da-status")
             if status is not None and status not in ("success","'success'",'"success"'):
                 raise WireError("passport_status_rejected")
             token=data.get("from-pp","")
             if not token:
-                raise WireError("passport_ticket_missing")
+                raise PassportResponseError("passport_ticket_missing",headers["authentication-info"])
             # Some legacy implementations quote the opaque ticket while
             # others use the unquoted Microsoft grammar. Never alter the
             # value except removing matching enclosing quotes. The NS must
             # still independently accept it before login is considered valid.
             if token[0] in ("'",'"'):
                 if len(token)<3 or token[-1]!=token[0]:
-                    raise WireError("passport_ticket_invalid")
+                    raise PassportResponseError("passport_ticket_invalid",headers["authentication-info"])
                 token=token[1:-1]
             if not 1<=len(token)<=3000 or any(ord(c)<33 or ord(c)>126 or c=="," for c in token):
-                raise WireError("passport_ticket_invalid")
+                raise PassportResponseError("passport_ticket_invalid",headers["authentication-info"])
             return token
         raise WireError("passport_redirect_limit")

@@ -8,7 +8,7 @@ from .msnp import dispatch_preflight,WireError
 from .telegram import TelegramBot,TelegramFailure
 from .web import AdminServer
 from .crosstalk import EndpointPolicy,EndpointRejected,Notification,CrossTalkDriver
-from .passport import Passport
+from .passport import Passport,PassportResponseError
 from .runtime import Runtime
 
 
@@ -97,6 +97,8 @@ def main(argv=None):
         print("Failed:",reason,file=sys.stderr)
         if isinstance(exc,EndpointRejected):
             print("Service endpoint:",exc.public_host,exc.public_port,file=sys.stderr)
+        if isinstance(exc,PassportResponseError):
+            print("Authentication response format:",exc.safe_description,file=sys.stderr)
         return 1
     except OSError:
         print("Failed: local_io_error",file=sys.stderr)
