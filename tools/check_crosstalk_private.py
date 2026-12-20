@@ -14,7 +14,7 @@ import uuid
 from pathlib import Path
 
 from skyski_msn.core import Router, address
-from skyski_msn.crosstalk import CrossTalkDriver, EndpointPolicy, EndpointRejected
+from skyski_msn.crosstalk import CrossTalkDriver, EndpointPolicy, EndpointRejected, Rejected
 from skyski_msn.passport import Passport
 from skyski_msn.msnp import WireError
 from skyski_msn.transport import DeliveryNotAttempted
@@ -37,12 +37,9 @@ def require(condition, reason):
 
 def credentials():
     result = []
-    for i, prefix in enumerate(PREFIXES):
+    for prefix in PREFIXES:
         account = os.environ.get(prefix + "_ACCOUNT", "")
         password = os.environ.get(prefix + "_PASSWORD", "")
-        if i == 2 and not account and not password:
-            print("Third dedicated account not configured; two-account checks only.", flush=True)
-            continue
         require(bool(account and password), "dedicated_secrets_missing")
         result.append((address(account), password))
     require(len({account for account, _ in result}) == len(result), "accounts_must_be_distinct")
@@ -186,7 +183,20 @@ def run():
                             # Historical FL ADD supports an explicit group. Use only
                             # the default group actually advertised by the server.
                             group = 0 if list_name == "FL" and 0 in driver.ns.groups else None
-                            driver.ns.modify_list("ADD", list_name, target, group=group)
+                            try:
+                                driver.ns.modify_list("ADD", list_name, target, group=group)
+                            except Rejected as exc:
+                                if exc.code != "216":
+                                    raise
+                                # The earlier live run returned 216 even though FL/AL
+                                # were persisted. Re-read the server snapshot once;
+                                # never assume success or blindly retry the mutation.
+                                driver.close()
+                                driver.login(dict(accounts)[driver.ns.account])
+                                row = driver.ns.contacts.get(target)
+                                if not row or not row.flags & bit:
+                                    raise
+                                print(f"Verified persisted {list_name} after server 216", flush=True)
                         require(driver.ns.contacts[target].flags & bit, "list_ack_not_applied")
                     print(f"PASS contact pair direction {i+1}; AL and FL", flush=True)
                     for item in drivers:
