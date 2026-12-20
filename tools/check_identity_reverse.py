@@ -14,7 +14,7 @@ from pathlib import Path
 from skyski_msn.core import Router, label
 from skyski_msn.crosstalk import CrossTalkDriver
 from skyski_msn.passport import Passport
-from skyski_msn.telegram import TelegramBot, GroupAdapter
+from skyski_msn.telegram import TelegramBot, GroupAdapter, TelegramFailure
 from tools.check_crosstalk_private import credentials, require, TracedEndpoints
 from tools.check_identity_live import CODE
 
@@ -134,20 +134,32 @@ def run():
                 bot.expected=(event.actor,command)
                 TelegramBot.send_identity_control(bot,event,command)
                 print("PASS test-only challenge privately handed to the human Telegram target",flush=True)
+                # Keep the issued challenge in the router DB, not tied to an
+                # idle legacy Switchboard. Refresh both real rosters before
+                # accepting the user's response. An idle NS/SB disconnect
+                # must not terminate the human's five-minute test window.
+                robot.close()
+                peer.close()
                 stage="await_human_acceptance"
                 accepted=None
                 # Five-minute issuance TTL in core; leave time for the final
                 # checks and avoid retrying a command after expiry.
                 until=time.monotonic()+240
                 while accepted is None and time.monotonic()<until:
-                    robot.poll()
-                    # Keep the peer's notification socket alive without
-                    # consuming its Switchboard's later identity reply.
-                    peer.ns.poll()
-                    accepted=select_accept(bot,bot.updates(0,timeout=0),event.actor,probe["update_id"],code)
+                    try:
+                        accepted=select_accept(bot,bot.updates(0,timeout=0),event.actor,probe["update_id"],code)
+                    except TelegramFailure as exc:
+                        if exc.reason not in ("telegram_rate_limit","telegram_transport","telegram_request_failed"):
+                            raise
+                        # Read-only zero-offset probe, safe to retry boundedly.
+                        time.sleep(min(10,max(2,exc.retry_after)))
                     if accepted is None:
-                        time.sleep(2)
+                        time.sleep(3)
                 require(accepted is not None,"human_acceptance_not_received")
+                stage="refresh_msn_roster"
+                for driver,(_,password) in zip(drivers,test_accounts):
+                    driver.login(password)
+                require(robot.router.can_relay_contact(source_account),"source_no_longer_eligible")
                 stage="actual_telegram_acceptance"
                 bot.selected=accepted
                 bot.expected=(event.actor,"Identity bound. Use /identity to check the linked platforms.")
@@ -161,7 +173,7 @@ def run():
                         "one_time_request_not_consumed")
                 print("PASS real human Telegram private redemption and confirmed target identity binding",flush=True)
                 stage="name_and_history"
-                _,reply=real_control(robot,peer,sb,"/identity","Display name:")
+                sb,reply=real_control(robot,peer,None,"/identity","Display name:")
                 actual=bot.parse_identity_control(accepted)
                 require("Display name: "+label(actual.name) in reply and "telegram" in reply,"telegram_name_priority_failed")
                 require(robot.router.db.execute("SELECT count(*) FROM messages").fetchone()[0]==0 and
@@ -180,8 +192,10 @@ def run():
                 for router in reversed(routers):
                     router.close()
         return 0
-    except Exception:
-        print("FAIL "+stage+"; no private data or credentials logged",flush=True)
+    except Exception as exc:
+        # Only fixed exception class and a known-safe Telegram error reason.
+        reason=exc.reason if isinstance(exc,TelegramFailure) else type(exc).__name__
+        print("FAIL "+stage+"; "+reason+"; no private data or credentials logged",flush=True)
         return 1
 
 

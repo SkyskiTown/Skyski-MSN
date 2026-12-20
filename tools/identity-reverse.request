@@ -1,1 +1,1 @@
-Authorized dedicated MSN-initiated identity acceptance.
+Authorized retry: reconnect and refresh roster after human response, rather than holding idle legacy sessions.
