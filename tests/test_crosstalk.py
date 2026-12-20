@@ -32,7 +32,7 @@ class ScriptedEndpoints:
         self.policy=EndpointPolicy(resolve=lambda *args:[(None,None,None,None,(IP,1863))],connect=self.connect)
 
     def connect(self,endpoint,timeout):
-        self.test.assertEqual(endpoint,(IP,1863))
+        self.test.assertIn(endpoint,((IP,1863),(IP,1864)))
         self.endpoints.append(endpoint)
         script=self.scripts.pop(0)
         client,server=socket.socketpair()
@@ -156,7 +156,7 @@ class TestCrossTalk(unittest.TestCase):
         usr=wire.read()
         self.assertEqual(usr.args[1:],("TWN","I",BOT))
         if redirect:
-            wire.send("XFR",usr.args[0],"NS",IP+":1863","0",IP+":1863")
+            wire.send("XFR",usr.args[0],"NS",IP+":1864","0",IP+":1863")
             return
         wire.send("USR",usr.args[0],"TWN","S","lc=1033,id=507")
         auth=wire.read()
@@ -210,6 +210,7 @@ class TestCrossTalk(unittest.TestCase):
         driver=CrossTalkDriver(self.router,BOT,fixture.policy,self.passport())
         self.addCleanup(driver.close)
         driver.login("PASSWORD_FIXTURE")
+        self.assertEqual(fixture.endpoints[:2],[(IP,1863),(IP,1864)])
         roster={r["address"]:r for r in self.router.contacts()}
         self.assertEqual(roster[PEER]["online"],1)
         self.assertEqual(roster[OTHER]["eligible"],0)
@@ -318,18 +319,36 @@ class TestCrossTalk(unittest.TestCase):
                               connect=lambda *_args,**_kwargs:self.fail("must never connect"))
         policy.initialize()
         with self.assertRaises(EndpointRejected) as caught:
-            policy.open("ms.msgrsvcs.ctsrv.xyz:1864")
+            policy.open("ms.msgrsvcs.ctsrv.xyz:1865")
         self.assertEqual(caught.exception.public_host,"ms.msgrsvcs.ctsrv.xyz")
-        self.assertEqual(caught.exception.public_port,"1864")
+        self.assertEqual(caught.exception.public_port,"1865")
         with self.assertRaises(EndpointRejected) as caught:
             policy.open("person@example.invalid:12345")
         self.assertEqual(caught.exception.public_host,"(unrecognized hostname)")
+
+    def test_verified_dispatch_address_failover_and_alternate_port(self):
+        seen=[]
+        a,b=socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        def connect(endpoint,timeout):
+            seen.append(endpoint)
+            if endpoint[0]=="8.8.8.8":
+                raise OSError("fixture unavailable")
+            return a
+        policy=EndpointPolicy(resolve=lambda *_:[
+            (None,None,None,None,("8.8.8.8",1863)),
+            (None,None,None,None,(IP,1863))],connect=connect)
+        policy.initialize()
+        wire=policy.open("ms.msgrsvcs.ctsrv.xyz:1864")
+        self.assertEqual(seen,[("8.8.8.8",1864),(IP,1864)])
+        wire.close()
 
     def test_legacy_redirect_not_trusted_by_default(self):
         policy=EndpointPolicy(resolve=lambda *_:[(None,None,None,None,(IP,1863))],
                               connect=lambda *_args,**_kwargs:self.fail("must never connect"))
         policy.initialize()
-        for endpoint in ("127.0.0.1:1863","other.invalid:1863","1.1.1.1:1863",IP+":443"):
+        for endpoint in ("127.0.0.1:1863","other.invalid:1863","1.1.1.1:1863","1.1.1.1:1864",IP+":443"):
             with self.assertRaises(WireError):
                 policy.open(endpoint)
 

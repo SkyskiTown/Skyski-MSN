@@ -96,7 +96,7 @@ def main(argv=None):
         reason=exc.reason if isinstance(exc,TelegramFailure) else str(exc) if isinstance(exc,(RuleError,WireError)) else "local_configuration_invalid"
         print("Failed:",reason,file=sys.stderr)
         if isinstance(exc,EndpointRejected):
-            print("Rejected service redirect:",exc.public_host,exc.public_port,file=sys.stderr)
+            print("Service endpoint:",exc.public_host,exc.public_port,file=sys.stderr)
         return 1
     except OSError:
         print("Failed: local_io_error",file=sys.stderr)

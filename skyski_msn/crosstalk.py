@@ -50,6 +50,9 @@ class EndpointPolicy:
         if profile not in PROFILES:
             raise ValueError("invalid_crosstalk_profile")
         self.host=PROFILES[profile][0]
+        # Windows real Dispatch XFR NS returned port 1864 for the xyz
+        # service on 2026-12-20. Restrict it to the same trusted IP/host set.
+        self.allowed_ports=frozenset((1863,1864) if profile=="xyz" else (1863,))
         self.resolve,self.connect=resolve,connect
         try:
             self.extra=frozenset(str(ipaddress.IPv4Address(ip)) for ip in approved_ips)
@@ -76,10 +79,10 @@ class EndpointPolicy:
         if not isinstance(endpoint,str) or endpoint.count(":")!=1:
             raise WireError("untrusted_legacy_endpoint")
         host,port=endpoint.rsplit(":",1)
-        if port!="1863":
+        if not re.fullmatch(r"[0-9]{1,5}",port) or int(port) not in self.allowed_ports:
             raise EndpointRejected("untrusted_legacy_port",host,port)
         if host.lower()==self.host:
-            ip=sorted(self.ips)[0]
+            candidates=sorted(self.ips)[:3]
         else:
             try:
                 ip=str(ipaddress.IPv4Address(host))
@@ -87,10 +90,16 @@ class EndpointPolicy:
                 raise EndpointRejected("untrusted_legacy_endpoint",host,port) from None
             if ip not in self.ips|self.extra:
                 raise EndpointRejected("untrusted_legacy_ip",host,port)
-        try:
-            return Wire(self.connect((ip,1863),timeout=5))
-        except OSError:
-            raise WireError("crosstalk_connect_failed") from None
+            candidates=[ip]
+        # Fail over only among verified public addresses for the approved
+        # official hostname, never an arbitrary DNS name from an XFR.
+        for ip in candidates:
+            try:
+                return Wire(self.connect((ip,int(port)),timeout=5))
+            except OSError:
+                continue
+        raise EndpointRejected("crosstalk_connect_failed",host,port)
+
 
 
 @dataclass(frozen=True)
