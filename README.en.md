@@ -2,11 +2,11 @@
 
 [简体中文](README.md) | [Requirements](docs/REQUIREMENTS.md) | [Development status](docs/STATUS.md)
 
-**Experimental development version — not production-ready.** The clean rewrite includes a direct CrossTalk MSNP9/TWN driver, roster synchronization, private Switchboard management, Telegram group adapter, durable router and supervised runtime. Three dedicated CrossTalk accounts passed real login, mutual contact setup, persistent nonempty roster, online presence, bidirectional private text, /rooms, /join, /switch, /leave controls, same-room MSN fanout without sender echo, and cross-room isolation on Windows GitHub Actions on 2026-12-20. Actual Telegram group relay remains unverified. Local protocol/socket and simulated API tests are not evidence of live message delivery.
+**Experimental development version — not production-ready.** The clean rewrite includes a direct CrossTalk MSNP9/TWN driver, roster synchronization, private Switchboard management, Telegram group adapter, durable router and supervised runtime. Three dedicated CrossTalk accounts passed real login, mutual contact setup, persistent nonempty roster, online presence, bidirectional private text, /rooms, /join, /switch, /leave controls, same-room MSN fanout without sender echo, and cross-room isolation on Windows GitHub Actions on 2026-12-20. Bidirectional relay between one real private non-topic Telegram test group and two MSN contacts also passed. Multiple live Telegram groups and long-running operation remain unverified. Local protocol/socket and simulated API tests are not evidence of live message delivery.
 
 ## Next steps
 
-1. Live three-account CrossTalk login, roster, bidirectional private messages, room fanout and isolation passed; verify offline catch-up and live bidirectional relay using a dedicated Telegram test group.
+1. Live three-account CrossTalk login, roster, bidirectional private messages, room fanout and isolation passed; live bidirectional relay using a dedicated Telegram test group passed; verify actual offline catch-up, multi-group isolation and sustained operation.
 2. Finish Web contact add/remove/block/unblock and verified automatic additions.
 3. Verify existing TGBridge integration, end-user identity binding, and Console SSO/MFA.
 4. Independently accept resilience, Windows installation and Linux deployment.
