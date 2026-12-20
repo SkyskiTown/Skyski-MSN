@@ -137,6 +137,10 @@ class Handler(BaseHTTPRequestHandler):
                 if set(data)!={"peer","operation"}:
                     raise ValueError()
                 result={"id":router.queue_contact_action(**data),"status":"queued"}
+            elif self.path=="/api/identity-unlink":
+                if set(data)!={"platform","identity"}:
+                    raise ValueError()
+                result={"unlinked":router.unlink_identity(**data)}
             elif self.path=="/api/private-reply":
                 if set(data)!={"peer","text"}:
                     raise ValueError()

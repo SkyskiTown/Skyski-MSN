@@ -34,3 +34,8 @@ The opt-in dedicated login workflow accesses only two temporary repository Actio
 
 
 On 2026-12-20, the dedicated Windows login workflow [passed](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50586625291) with a real account. The service returned an empty contact list (count 0). This demonstrates the login and initial synchronization boundary, but not real messages, nonempty contacts or Telegram groups. The accompanying [49-test CI matrix](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50586625266) passed all five jobs.
+
+
+## Identity control boundary
+
+MSN identity commands are accepted only in the eligible contact's authenticated one-to-one Switchboard. Telegram identity commands are accepted only for direct human private messages with matching positive sender/chat IDs; ordinary private messages, group commands, forwarded messages, topics and bot senders cannot redeem a binding. Private control replies are never placed in the relay outbox; failures do not automatically repeat an ambiguous send. The initiating account supplies the exact target platform ID; only the specified independently authenticated target can redeem the SHA-256-hashed five-minute single-use token. A link cannot merge two identities on the same platform. Revocation, group changes and loss of MSN eligibility cancel relevant requests. No identity link authorizes additional room/history/admin access. Linked names use observed Minecraft > Telegram > MSN, never claimed nicknames. Minecraft requires a trusted server-side online-mode UUID source; a TGBridge bot message is not player identity proof. The adapter contract is disabled by default and no public HTTP endpoint grants Minecraft identity. Existing legacy plaintext transport limits still apply.

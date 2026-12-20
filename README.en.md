@@ -8,7 +8,7 @@
 
 1. Live three-account CrossTalk login, roster, bidirectional private messages, room fanout and isolation passed; live bidirectional relay using a dedicated Telegram test group passed; real CrossTalk offline catch-up, restart persistence, and supervised reconnect after a real socket interruption also passed; two live Telegram groups and their isolation passed; verify sustained two-worker operation and remaining administration and integration requirements.
 2. Contact add/remove/block/unblock via the Web API and verified automatic addition passed live checks; browser interaction and sustained runtime remain to be accepted.
-3. Verify existing TGBridge integration, end-user identity binding, and Console SSO/MFA.
+3. MSN–Telegram binding, unlinking and name priority are implemented; dedicated live acceptance is pending. A trusted Minecraft server adapter, actual TGBridge interoperability and Console SSO/MFA remain pending.
 4. Independently accept resilience, Windows installation and Linux deployment.
 
 ## Scope
@@ -61,6 +61,10 @@ The login check actually signs in and sets presence but sends no chat. The live 
 ### Contact management
 
 In live mode, the local administration UI supports viewing contacts and presence, adding, removing, blocking and unblocking. Completion requires confirmation against a full server roster. After adding the robot, a reverse-only applicant can send `/verify` in a private conversation, then send `/verify CODE` in that same conversation within five minutes. Normal private messaging and room access become available only after account control and persisted roster changes are confirmed. Administrator-deleted or blocked contacts cannot bypass restrictions using this flow. No account password is requested; this is not Telegram or Minecraft identity binding.
+
+### Cross-platform identity binding
+
+Binding is optional and does not change room membership or history access. In separate private conversations with the bot, send `/identity` to obtain the exact ID of each account. Initiate with `/bind telegram NUMERIC_ID` or `/bind msn MSN_ACCOUNT`; the bot privately returns a five-minute one-time code. From the specified target account, send `/bind accept CODE` privately to complete the binding. `/bind cancel` cancels an initiated request; `/unbind` separates the current identity. Never publish the code or provide passwords. Telegram private conversations handle identity controls only; ordinary private messages are not relayed. Name priority is Minecraft > Telegram > MSN, and historical records are not rewritten. The administrator can inspect and revoke links, but cannot forcibly create one. Minecraft has a trusted UUID adapter contract and local tests, but real commands are disabled until the adapter is integrated; names in TGBridge messages are not credentials.
 
 See [protocol design and verification limits](docs/PROTOCOL.md).
 

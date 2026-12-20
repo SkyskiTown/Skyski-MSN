@@ -174,22 +174,25 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.r.cursor_plan(BOT),2)
 
     def test_identity_verification_both_sides_and_priority(self):
-        self.r.observe_identity("telegram","777","Telegram Alice")
-        ident,s1,s2=self.r.issue_binding(("msn",ALICE),("telegram","777"))
-        with self.assertRaises(RuleError):
-            self.r.redeem_binding("msn",BOB,ident,s1)
-        self.assertEqual(self.r.redeem_binding("msn",ALICE,ident,s1),"waiting")
+        self.r.minecraft_binding_enabled=True  # trusted adapter fixture, not live Minecraft
+        reply=self.r.receive_msn_identity("m1",ALICE,"/bind telegram 777")
+        code=reply.split("/bind accept ")[1].split()[0]
+        self.assertEqual(self.r.receive_telegram_identity(bot=BOT,update=1,actor=888,name="Intruder",text="/bind accept "+code),"Invalid or expired binding code.")
         self.assertEqual(self.r.observe_identity("msn",ALICE,"MSN Alice"),"MSN Alice")
-        self.assertEqual(self.r.redeem_binding("telegram","777",ident,s2),"bound")
+        self.assertIn("Identity bound",self.r.receive_telegram_identity(bot=BOT,update=2,actor=777,name="Telegram Alice",text="/bind accept "+code))
         self.assertEqual(self.r.observe_identity("msn",ALICE,"MSN Alice"),"Telegram Alice")
         mc="1de3acd0-35f4-458e-a4e4-123456789abc"
-        self.r.observe_identity("minecraft",mc,"Minecraft Alice")
-        i,s1,s2=self.r.issue_binding(("telegram","777"),("minecraft",mc))
-        self.r.redeem_binding("telegram","777",i,s1)
-        self.r.redeem_binding("minecraft",mc,i,s2)
+        reply=self.r.receive_telegram_identity(bot=BOT,update=3,actor=777,name="Telegram Alice",text="/bind minecraft "+mc)
+        code=reply.split("/bind accept ")[1].split()[0]
+        self.assertIn("Identity bound",self.r.minecraft_identity_control(mc,"Minecraft Alice","/bind accept "+code))
         self.join(ALICE,"a")
         self.msn(ALICE,"hello")
         self.assertEqual(self.drain("telegram"),[("-10001","[MSN] Minecraft Alice: hello")])
+        self.assertEqual(self.group(4,-10001,1,777,"from Telegram"),"room")
+        self.assertEqual(self.drain("msn"),[(ALICE,"[TELEGRAM] Minecraft Alice: from Telegram")])
+        self.assertEqual(self.r.receive_msn_identity("m2",ALICE,"/unbind"),"Identity unlinked.")
+        self.assertEqual(self.r.observe_identity("msn",ALICE,"MSN Alice"),"MSN Alice")
+        self.assertEqual(self.r.observe_identity("telegram","777","Telegram Alice"),"Minecraft Alice")
 
     def test_msn_adapter_records_actual_driver_result(self):
         self.join(ALICE,"a")
@@ -232,7 +235,7 @@ class CoreTests(unittest.TestCase):
         finally:
             db.close()
         self.r=Router(self.db,clock=lambda:self.clock)
-        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0],3)
+        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0],4)
         self.assertEqual(self.r.admin_history("private",ALICE)[0]["body"],"keep")
         self.r.register_contact(ALICE,"Alice",eligible=True,online=True)
         self.assertEqual(self.r.claim("msn").body,"keep")

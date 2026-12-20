@@ -5,7 +5,7 @@ import json
 import re
 import ssl
 from dataclasses import dataclass
-from .core import RuleError
+from .core import RuleError, is_identity_command
 
 
 class TelegramFailure(RuntimeError):
@@ -31,6 +31,13 @@ class GroupEvent:
     name: str
     text: str
     bridge: bool = False
+
+
+@dataclass(frozen=True)
+class PrivateIdentityEvent:
+    actor: int
+    name: str
+    text: str
 
 
 class TelegramBot:
@@ -155,6 +162,36 @@ class TelegramBot:
         name=" ".join(x for x in (sender.get("first_name"),sender.get("last_name")) if isinstance(x,str))
         return GroupEvent(chat["id"],m["message_id"],sender["id"],name,m["text"],bridge)
 
+    def parse_identity_control(self,update):
+        # No ordinary private chats, groups, topics or bot relays can prove
+        # identity here. Sender and direct private chat must be the same ID.
+        m=update.get("message")
+        if not isinstance(m,dict) or not isinstance(m.get("chat"),dict) or not isinstance(m.get("from"),dict):
+            return None
+        chat,sender=m["chat"],m["from"]
+        if (chat.get("type")!="private" or not positive(chat.get("id")) or
+            not positive(sender.get("id")) or chat["id"]!=sender["id"] or sender["id"]==self.id or
+            sender.get("is_bot") is not False or not positive(m.get("message_id")) or
+            any(k in m for k in ("sender_chat","message_thread_id","forward_origin","forward_date","forward_from","forward_from_chat","forward_sender_name","via_bot","is_automatic_forward")) or
+            m.get("is_topic_message") is True or not is_identity_command(m.get("text"))):
+            return None
+        name=" ".join(x for x in (sender.get("first_name"),sender.get("last_name")) if isinstance(x,str))
+        return PrivateIdentityEvent(sender["id"],name,m["text"])
+
+    def send_identity_control(self,event,text):
+        # This is a private reply solely to the user who issued an identity
+        # control command. The room send API stays strictly group-only.
+        if (not self.ready or not isinstance(event,PrivateIdentityEvent) or not positive(event.actor) or
+            event.actor==self.id or not is_identity_command(event.text) or not isinstance(text,str) or not text.strip() or
+            len(text.encode("utf-16-le"))//2>4096):
+            raise TelegramFailure("telegram_invalid_identity_reply",rejected=True)
+        reply=self._call("sendMessage",{"chat_id":event.actor,"text":text,"link_preview_options":{"is_disabled":True}})
+        if (not isinstance(reply,dict) or not positive(reply.get("message_id")) or
+            not isinstance(reply.get("chat"),dict) or reply["chat"].get("type")!="private" or
+            reply["chat"].get("id")!=event.actor):
+            raise TelegramFailure("telegram_response_invalid")
+        return reply["message_id"]
+
     def send(self,chat,text):
         if (not self.ready or not group_id(chat) or not isinstance(text,str) or not text.strip() or
             len(text.encode("utf-16-le"))//2>4096):
@@ -189,6 +226,18 @@ class GroupAdapter:
         batch=self.bot.updates(offset,timeout=timeout)
         count=0
         for update in batch:
+            identity=self.bot.parse_identity_control(update)
+            if identity is not None:
+                reply=self.router.receive_telegram_identity(bot=self.bot.id,update=update["update_id"],
+                    actor=identity.actor,name=identity.name,text=identity.text)
+                if reply is not None:
+                    try:
+                        self.bot.send_identity_control(identity,reply)
+                    except TelegramFailure as exc:
+                        self.router.transport_fault("telegram_identity_reply_failed")
+                        if not exc.rejected:
+                            raise
+                continue
             event=self.bot.parse(update)
             kw={} if event is None else dict(chat=event.chat,message=event.message,actor=event.actor,
                                              name=event.name,text=event.text,trusted_bridge=event.bridge)

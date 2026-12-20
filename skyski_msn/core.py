@@ -18,6 +18,12 @@ MSN_RE = re.compile(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+", re.ASCII)
 MAX_MESSAGE = 16384
 MAX_PENDING = 10000
 MAX_LOG = 200
+IDENTITY_COMMANDS = frozenset(("/identity", "/bind", "/unbind"))
+BINDING_TTL = 300
+
+
+def is_identity_command(text):
+    return isinstance(text,str) and bool(text.strip()) and text.strip().split(None,1)[0].lower() in IDENTITY_COMMANDS
 
 
 class RuleError(ValueError):
@@ -100,8 +106,10 @@ class Dispatch:
 class Router:
     """One private state database; all routing and membership changes atomic."""
 
-    def __init__(self, path, *, clock=time.time):
+    def __init__(self, path, *, clock=time.time, minecraft_binding_enabled=False):
         self.clock = clock
+        # Only an independently authenticated Minecraft server adapter may enable this.
+        self.minecraft_binding_enabled = minecraft_binding_enabled is True
         self.lock = RLock()
         self.path = Path(path).resolve()
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -122,7 +130,7 @@ class Router:
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")
-            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, 3):
+            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, 3, 4):
                 raise RuleError("unsupported_schema")
             self.db.executescript("""
             CREATE TABLE IF NOT EXISTS rooms(
@@ -182,10 +190,14 @@ class Router:
               platform TEXT NOT NULL CHECK(platform IN ('msn','telegram','minecraft')),
               identity TEXT NOT NULL, name TEXT NOT NULL, person TEXT NOT NULL,
               PRIMARY KEY(platform,identity), UNIQUE(person,platform));
-            CREATE TABLE IF NOT EXISTS binding_proof(
-              id TEXT PRIMARY KEY, p1 TEXT NOT NULL, i1 TEXT NOT NULL, p2 TEXT NOT NULL, i2 TEXT NOT NULL,
-              h1 TEXT NOT NULL, h2 TEXT NOT NULL, ok1 INTEGER NOT NULL DEFAULT 0, ok2 INTEGER NOT NULL DEFAULT 0,
-              expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS identity_requests(
+              digest TEXT PRIMARY KEY, p1 TEXT NOT NULL, i1 TEXT NOT NULL,
+              p2 TEXT NOT NULL, i2 TEXT NOT NULL, created INTEGER NOT NULL,
+              expires INTEGER NOT NULL, UNIQUE(p1,i1));
+            CREATE INDEX IF NOT EXISTS identity_request_target ON identity_requests(p2,i2);
+            CREATE TABLE IF NOT EXISTS identity_attempts(
+              platform TEXT NOT NULL, identity TEXT NOT NULL, window INTEGER NOT NULL,
+              count INTEGER NOT NULL, PRIMARY KEY(platform,identity));
             CREATE TABLE IF NOT EXISTS attempts(account TEXT PRIMARY KEY, window INTEGER NOT NULL, count INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS cursor(bot INTEGER PRIMARY KEY, offset INTEGER NOT NULL, observed INTEGER);
             CREATE TABLE IF NOT EXISTS faults(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created INTEGER NOT NULL);
@@ -195,7 +207,9 @@ class Router:
                     db.execute("ALTER TABLE outbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0")
                 if "recovery_attempts" not in {col["name"] for col in db.execute("PRAGMA table_info(contact_actions)")} :
                     db.execute("ALTER TABLE contact_actions ADD COLUMN recovery_attempts INTEGER NOT NULL DEFAULT 0")
-                db.execute("PRAGMA user_version=3")
+                # Retire unexposed experimental two-code challenges; preserve identity groups/history.
+                db.execute("DROP TABLE IF EXISTS binding_proof")
+                db.execute("PRAGMA user_version=4")
                 db.execute("UPDATE contact_actions SET state='unknown',reason='interrupted' WHERE state='working'")
                 db.execute("UPDATE contact_meta SET server_online=0")
                 db.execute("UPDATE outbox SET state='unknown',body=NULL WHERE state='sending'")
@@ -278,6 +292,7 @@ class Router:
         else:
             self._leave(db,peer)
             self._cancel(db,"platform='msn' AND target=?",(peer,))
+            self._cancel_identity_requests(db,"msn",peer)
 
     def _roster_contact(self,db,peer,name,eligible,online,flags=None):
         if flags is not None:
@@ -605,10 +620,12 @@ class Router:
             if not rows:
                 return "No accessible messages."
             return "\n".join(f"[{r['source'].upper()}] {r['name']}: {r['body']}" for r in rows)
-        if command=="/bind":
-            return "Identity verification is not enabled in this development version."
+        if is_identity_command(text):
+            # Secrets are returned directly on the authenticated private
+            # transport, never placed in the durable chat/outbox.
+            return "Use identity commands in a live private conversation with the robot."
         return ("/rooms, /join <room> [code], /switch <room> [code], /leave, "
-                "/status, /history [room|private] [1-10], /private <message>, /help. "
+                "/status, /history [room|private] [1-10], /private <message>, /identity, /bind, /unbind, /help. "
                 "Room and private messages are recorded. Unneeded credentials must not be sent to the bot.")
 
     def receive_msn(self,event,peer,text):
@@ -618,22 +635,59 @@ class Router:
             contact=self._allowed(db,peer)
             if self._seen(db,"msn",event):
                 return "duplicate"
+            name=self._observed_name(db,"msn",peer,contact["name"])
             if text.lstrip().startswith("/"):
-                reply=self._command(db,peer,contact["name"],text.strip())
+                reply=self._command(db,peer,name,text.strip())
                 self._enqueue(db,"msn",peer,reply)
                 return "control"
             room=self._active(db,peer)
             if room is None:
-                self._private(db,peer,contact["name"],text)
+                self._private(db,peer,name,text)
                 return "private"
             if not room["enabled"]:
-                self._private(db,peer,contact["name"],text)
+                self._private(db,peer,name,text)
                 self._enqueue(db,"msn",peer,"Room paused. Message recorded privately, not relayed.")
                 return "paused"
-            name=self._observed_name(db,"msn",peer,contact["name"])
             msg=self._new_message(db,"room",room["room"],None,"msn",peer,name,text)
             self._project(db,msg,room,"msn",peer,name,text)
             return "room"
+
+    def receive_msn_identity(self,event,peer,text):
+        """Private live MSN driver only. Return control reply in memory."""
+        peer=address(peer)
+        with self.tx() as db:
+            contact=self._allowed(db,peer)
+            if self._seen(db,"msn",event):
+                return None
+            self._observed_name(db,"msn",peer,contact["name"])
+            return self._identity_command(db,"msn",peer,text)
+
+    def receive_telegram_identity(self,*,bot,update,actor,name,text):
+        """Authenticated direct Telegram user->bot private controls only.
+        The adapter validates chat type, sender and chat ID; no private relay.
+        """
+        if not _positive(bot) or not _positive(actor) or actor==bot or type(update) is not int or not 0<=update<2**53-1:
+            raise RuleError("invalid_update")
+        with self.tx() as db:
+            cursor=db.execute("SELECT offset FROM cursor WHERE bot=?",(bot,)).fetchone()
+            if cursor is not None and update<cursor["offset"]:
+                return None
+            self._observed_name(db,"telegram",str(actor),name)
+            result=self._identity_command(db,"telegram",str(actor),text)
+            db.execute("""INSERT INTO cursor VALUES(?,?,?) ON CONFLICT(bot) DO UPDATE SET
+                          offset=max(offset,excluded.offset),observed=excluded.observed""",(bot,update+1,self.now()))
+            return result
+
+    def minecraft_identity_control(self,uuid,name,text):
+        """Trusted server-side adapter contract (not an HTTP/player claim).
+        Disabled until an authenticated online-mode UUID adapter is integrated.
+        """
+        if not self.minecraft_binding_enabled:
+            raise RuleError("minecraft_identity_not_enabled")
+        p,i=self._identity("minecraft",uuid)
+        with self.tx() as db:
+            self._observed_name(db,p,i,name)
+            return self._identity_command(db,p,i,text)
 
     def receive_telegram(self,*,bot,update,chat=None,message=None,actor=None,
                          name="",text=None,trusted_bridge=False):
@@ -759,11 +813,13 @@ class Router:
         if platform=="msn":
             return platform,address(identity)
         if platform=="telegram":
-            if not isinstance(identity,str) or not identity.isascii() or not identity.isdigit() or not _positive(int(identity)):
+            if not isinstance(identity,str) or not 1<=len(identity)<=16 or not identity.isascii() or not identity.isdigit() or not _positive(int(identity)):
                 raise RuleError("invalid_identity")
             return platform,str(int(identity))
         if platform=="minecraft":
             # Minecraft UUID, never an unverified player-name string.
+            if not isinstance(identity,str) or len(identity)>36:
+                raise RuleError("invalid_identity")
             import uuid
             try:
                 value=str(uuid.UUID(identity))
@@ -787,58 +843,127 @@ class Router:
         with self.tx() as db:
             return self._observed_name(db,platform,identity,name)
 
-    def issue_binding(self,first,second,ttl=600):
-        """Admin-only core API: both already-observed identities must prove
-        possession independently. Proofs are returned once, never logged."""
-        p1,i1=self._identity(*first)
-        p2,i2=self._identity(*second)
-        if p1==p2 or type(ttl) is not int or not 60<=ttl<=900:
-            raise RuleError("invalid_binding")
-        secret1,secret2=secrets.token_urlsafe(24),secrets.token_urlsafe(24)
-        ident=secrets.token_hex(12)
-        with self.tx() as db:
-            for p,i in ((p1,i1),(p2,i2)):
-                if not db.execute("SELECT 1 FROM held_identity WHERE platform=? AND identity=?",(p,i)).fetchone():
-                    raise RuleError("unobserved_identity")
-            db.execute("DELETE FROM binding_proof WHERE used=1 OR expires<?",(self.now(),))
-            if db.execute("SELECT count(*) FROM binding_proof").fetchone()[0]>=100:
-                raise RuleError("binding_capacity")
-            db.execute("INSERT INTO binding_proof(id,p1,i1,p2,i2,h1,h2,expires) VALUES(?,?,?,?,?,?,?,?)",
-                       (ident,p1,i1,p2,i2,hashlib.sha256(secret1.encode()).hexdigest(),
-                        hashlib.sha256(secret2.encode()).hexdigest(),self.now()+ttl))
-        return ident,secret1,secret2
+    def _person(self,db,p,i):
+        row=db.execute("SELECT person FROM held_identity WHERE platform=? AND identity=?",(p,i)).fetchone()
+        return row["person"] if row else None
 
-    def redeem_binding(self,platform,identity,ident,proof):
-        """Caller MUST be a verified transport, not a claimed browser ID."""
-        p,i=self._identity(platform,identity)
-        if not isinstance(proof,str) or len(proof)>100 or not isinstance(ident,str):
-            raise RuleError("invalid_proof")
-        dig=hashlib.sha256(proof.encode()).hexdigest()
-        with self.tx() as db:
-            row=db.execute("SELECT * FROM binding_proof WHERE id=? AND used=0 AND expires>=?",
-                           (ident,self.now())).fetchone()
-            if row is None:
-                raise RuleError("invalid_proof")
-            if (p,i)==(row["p1"],row["i1"]) and not row["ok1"] and hmac.compare_digest(dig,row["h1"]):
-                db.execute("UPDATE binding_proof SET ok1=1 WHERE id=?",(ident,))
-            elif (p,i)==(row["p2"],row["i2"]) and not row["ok2"] and hmac.compare_digest(dig,row["h2"]):
-                db.execute("UPDATE binding_proof SET ok2=1 WHERE id=?",(ident,))
-            else:
-                raise RuleError("invalid_proof")
-            row=db.execute("SELECT * FROM binding_proof WHERE id=?",(ident,)).fetchone()
-            if not (row["ok1"] and row["ok2"]):
-                return "waiting"
-            a=db.execute("SELECT person FROM held_identity WHERE platform=? AND identity=?",(row["p1"],row["i1"])).fetchone()[0]
-            b=db.execute("SELECT person FROM held_identity WHERE platform=? AND identity=?",(row["p2"],row["i2"])).fetchone()[0]
-            if a!=b:
-                overlap=db.execute("""SELECT 1 FROM held_identity a JOIN held_identity b ON a.platform=b.platform
+    def _cancel_identity_requests(self,db,p,i):
+        db.execute("DELETE FROM identity_requests WHERE (p1=? AND i1=?) OR (p2=? AND i2=?)",(p,i,p,i))
+
+    def _cancel_person_requests(self,db,person):
+        for row in db.execute("SELECT platform,identity FROM held_identity WHERE person=?",(person,)).fetchall():
+            self._cancel_identity_requests(db,row["platform"],row["identity"])
+
+    def _identity_eligible(self,db,p,i):
+        if p=="msn":
+            return bool(db.execute("SELECT 1 FROM contacts WHERE address=? AND eligible=1",(i,)).fetchone())
+        return p=="telegram" or p=="minecraft" and self.minecraft_binding_enabled
+
+    def _identity_rate(self,db,p,i):
+        now=self.now()
+        db.execute("DELETE FROM identity_attempts WHERE window>? OR window<=?",(now,now-60))
+        row=db.execute("SELECT count FROM identity_attempts WHERE platform=? AND identity=?",(p,i)).fetchone()
+        if row and row["count"]>=8:
+            return False
+        if not row and db.execute("SELECT count(*) FROM identity_attempts").fetchone()[0]>=5000:
+            return False
+        db.execute("""INSERT INTO identity_attempts VALUES(?,?,?,1)
+            ON CONFLICT(platform,identity) DO UPDATE SET count=count+1""",(p,i,now))
+        return True
+
+    def _identity_command(self,db,p,i,text):
+        if not is_identity_command(text):
+            return None
+        if len(text)>500 or not self._identity_rate(db,p,i):
+            return "Too many identity requests or invalid command. Try again later."
+        args=text.strip().split()
+        cmd=args.pop(0).lower()
+        now=self.now()
+        db.execute("DELETE FROM identity_requests WHERE expires<=? OR created>?",(now,now))
+        if cmd=="/identity" and not args:
+            person=self._person(db,p,i)
+            rows=db.execute("SELECT platform,identity,name FROM held_identity WHERE person=? ORDER BY CASE platform WHEN 'minecraft' THEN 0 WHEN 'telegram' THEN 1 ELSE 2 END",(person,)).fetchall()
+            return f"Your {p} ID: {i}\nDisplay name: {rows[0]['name']}\nIdentities: "+", ".join(r["platform"] for r in rows)
+        if cmd=="/unbind" and not args:
+            return "Identity unlinked." if self._unlink_identity(db,p,i) else "No linked identities."
+        if cmd!="/bind":
+            return "Usage: /identity or /unbind"
+        if len(args)==1 and args[0]=="cancel":
+            db.execute("DELETE FROM identity_requests WHERE p1=? AND i1=?",(p,i))
+            return "Pending binding cancelled."
+        if len(args)==2 and args[0]=="accept":
+            return self._accept_identity(db,p,i,args[1],now)
+        if len(args)!=2:
+            return "Use /identity on both platforms. Send /bind <msn|telegram|minecraft> <exact ID>, then /bind accept <code> privately on that target account. /bind cancel cancels a request."
+        try:
+            target=self._identity(args[0].lower(),args[1])
+        except RuleError:
+            return "Invalid target identity."
+        p2,i2=target
+        if p2==p:
+            return "Choose a different platform."
+        if p2=="minecraft" and not self.minecraft_binding_enabled:
+            return "Minecraft identity adapter is not enabled."
+        if not self._identity_eligible(db,p,i):
+            return "Identity unavailable."
+        a,b=self._person(db,p,i),self._person(db,p2,i2)
+        if a and a==b:
+            return "Already linked."
+        # A source explicitly names the exact target, and the target must
+        # independently return the private one-time code from that ID.
+        # A pending request is not a relation and grants no permission.
+        db.execute("DELETE FROM identity_requests WHERE p1=? AND i1=?",(p,i))
+        if db.execute("SELECT count(*) FROM identity_requests").fetchone()[0]>=100:
+            return "Binding capacity reached. Try again later."
+        code=secrets.token_urlsafe(24)
+        digest=hashlib.sha256(code.encode("ascii")).hexdigest()
+        db.execute("INSERT INTO identity_requests VALUES(?,?,?,?,?,?,?)",
+                   (digest,p,i,p2,i2,now,now+BINDING_TTL))
+        return f"Target: {p2} {i2}. On that exact account, privately send /bind accept {code} within 5 minutes. Do not post this code to a group or give it to anyone else."
+
+    def _accept_identity(self,db,p,i,code,now):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32}",code):
+            return "Invalid or expired binding code."
+        digest=hashlib.sha256(code.encode("ascii")).hexdigest()
+        row=db.execute("SELECT * FROM identity_requests WHERE digest=? AND p2=? AND i2=? AND created<=? AND expires>?",(digest,p,i,now,now)).fetchone()
+        if not row:
+            return "Invalid or expired binding code."
+        a,b=self._person(db,row["p1"],row["i1"]),self._person(db,p,i)
+        if not a or not b or not self._identity_eligible(db,row["p1"],row["i1"]) or not self._identity_eligible(db,p,i):
+            db.execute("DELETE FROM identity_requests WHERE digest=?",(digest,))
+            return "Binding no longer available."
+        if a==b:
+            db.execute("DELETE FROM identity_requests WHERE digest=?",(digest,))
+            return "Already linked."
+        overlap=db.execute("""SELECT 1 FROM held_identity a JOIN held_identity b ON a.platform=b.platform
                              WHERE a.person=? AND b.person=?""",(a,b)).fetchone()
-                if overlap:
-                    db.execute("UPDATE binding_proof SET used=1 WHERE id=?",(ident,))
-                    return "conflict"
-                db.execute("UPDATE held_identity SET person=? WHERE person=?",(a,b))
-            db.execute("UPDATE binding_proof SET used=1 WHERE id=?",(ident,))
-            return "bound"
+        if overlap:
+            db.execute("DELETE FROM identity_requests WHERE digest=?",(digest,))
+            return "Binding conflict. Unlink the existing identity first."
+        # Invalidate stale requests issued by/to either group, so a request
+        # cannot silently acquire a different set of identities later.
+        self._cancel_person_requests(db,a)
+        self._cancel_person_requests(db,b)
+        db.execute("UPDATE held_identity SET person=? WHERE person=?",(a,b))
+        return "Identity bound. Use /identity to check the linked platforms."
+
+    def _unlink_identity(self,db,p,i):
+        person=self._person(db,p,i)
+        if not person:
+            return False
+        self._cancel_person_requests(db,person)
+        if db.execute("SELECT count(*) FROM held_identity WHERE person=?",(person,)).fetchone()[0]<=1:
+            return False
+        db.execute("UPDATE held_identity SET person=? WHERE platform=? AND identity=?",(secrets.token_hex(16),p,i))
+        return True
+
+    def unlink_identity(self,platform,identity):
+        """Authenticated administrator may revoke; never create a link."""
+        p,i=self._identity(platform,identity)
+        with self.tx() as db:
+            if not self._person(db,p,i):
+                raise RuleError("unknown_identity")
+            return self._unlink_identity(db,p,i)
 
     def identities(self):
         with self.lock:

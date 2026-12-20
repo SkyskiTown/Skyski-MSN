@@ -16,7 +16,7 @@ import time
 from urllib.parse import unquote, quote
 import uuid
 
-from .core import address, label, RuleError
+from .core import address, label, RuleError, is_identity_command
 from .msnp import Wire, WireError, WireIdle, PrivateSwitchboard
 from .passport import PROFILES, Passport
 from .transport import DeliveryNotAttempted
@@ -501,7 +501,17 @@ class CrossTalkDriver:
             return
         if self.router.can_relay_contact(peer):
             self.counter+=1
-            self.router.receive_msn(self.prefix+":"+str(self.counter),peer,text)
+            event=self.prefix+":"+str(self.counter)
+            if is_identity_command(text):
+                reply=self.router.receive_msn_identity(event,peer,text)
+                # Identity codes never enter chat history/durable outbox.
+                # No automatic retry for an uncertain private control response.
+                if reply is not None:
+                    sb=self.sessions.get(peer)
+                    if sb is None or not sb.send_text(reply):
+                        self.router.transport_fault("msn_identity_control_not_delivered")
+            else:
+                self.router.receive_msn(event,peer,text)
         else:
             self._verification(peer,text)
 

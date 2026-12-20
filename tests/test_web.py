@@ -77,3 +77,23 @@ class WebTests(unittest.TestCase):
         self.assertEqual(json.loads(raw)[0]["state"],"pending")
         self.assertEqual(self.request("/api/contact-action",body)[0],400)
         self.assertEqual(self.request("/api/contact-action",{**body,"verified":True})[0],400)
+
+
+    def test_identity_unlink_authenticated_no_admin_forced_binding(self):
+        import re
+        peer="a@example.invalid"
+        self.r.register_contact(peer,"A",eligible=True,online=True)
+        reply=self.r.receive_msn_identity("1",peer,"/bind telegram 777")
+        token=re.search(r"/bind accept ([A-Za-z0-9_-]{32})",reply)[1]
+        self.r.receive_telegram_identity(bot=123,update=1,actor=777,name="TG",text="/bind accept "+token)
+        rows=json.loads(self.request("/api/identities")[1])
+        self.assertEqual(len({x["person"] for x in rows}),1)
+        body={"platform":"telegram","identity":"777"}
+        self.assertEqual(self.request("/api/identity-unlink",body,auth=False)[0],401)
+        self.assertEqual(self.request("/api/identity-unlink",body,origin="http://external.invalid")[0],401)
+        self.assertEqual(self.request("/api/identity-bind",body)[0],404)
+        status,raw,_=self.request("/api/identity-unlink",body)
+        self.assertEqual(status,200);self.assertTrue(json.loads(raw)["unlinked"])
+        rows=json.loads(self.request("/api/identities")[1])
+        self.assertEqual(len({x["person"] for x in rows}),2)
+        self.assertNotIn(token,str(rows))

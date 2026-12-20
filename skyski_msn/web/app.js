@@ -94,8 +94,26 @@ async function render(){
         const p=panel(tr("联系人","Contacts")),list=elt("div"),jobs=panel(tr("最近的名单操作","Recent contact operations")),identity=panel(tr("已观察到的身份","Observed identities"));
         const form=elt("form"),address=field(form,tr("CrossTalk 账号","CrossTalk account"),"","email");address.required=true;
         const add=elt("button",tr("添加联系人","Add contact"));add.type="submit";form.append(add);p.append(form,list);
-        for(const id of ids)identity.append(elt("p",id.platform+" · "+id.name+" · "+id.identity));
-        if(!ids.length)identity.append(elt("p",tr("暂无身份记录","No identities"),"muted"));
+        function showIdentities(records){
+          identity.replaceChildren(elt("h3",tr("联系人身份绑定","Identity bindings")));
+          const groups=new Map();for(const id of records){if(!groups.has(id.person))groups.set(id.person,[]);groups.get(id.person).push(id)}
+          const priority={minecraft:0,telegram:1,msn:2};
+          for(const members of groups.values()){
+            members.sort((a,b)=>priority[a.platform]-priority[b.platform]);
+            const group=elt("div",undefined,"contact-item");
+            group.append(elt("strong",members[0].name+" · "+(members.length>1?tr("已绑定","Linked"):tr("未绑定","Unlinked"))));
+            for(const id of members){
+              const line=elt("div",undefined,"row");line.append(elt("span",id.platform+" · "+id.name+" · "+id.identity));
+              if(members.length>1)line.append(btn(tr("解除绑定","Unlink"),async()=>{
+                if(!visible()||!confirm(tr("仅解除该身份与其他平台的绑定，不删除聊天记录。继续？","Unlink this identity without deleting history?")))return;
+                try{await api("/api/identity-unlink",{platform:id.platform,identity:id.identity});await refresh();notice(tr("已解除绑定","Unlinked"))}catch(err){notice(err.message)}
+              }));
+              group.append(line)
+            }
+            identity.append(group)
+          }
+          if(!records.length)identity.append(elt("p",tr("暂无身份记录","No identities"),"muted"))
+        }
         detail.append(p,jobs,identity);
         const states={pending:["等待处理","Queued"],working:["处理中","Processing"],unknown:["待重新同步","Awaiting roster sync"],succeeded:["服务端已确认","Confirmed"],rejected:["被拒绝","Rejected"],review:["需人工检查","Needs review"]};
         const actions={add:["添加","Add"],delete:["删除","Delete"],block:["屏蔽","Block"],unblock:["解除屏蔽","Unblock"]};
@@ -113,7 +131,8 @@ async function render(){
         async function refresh(){
           if(!visible()||refreshing)return;refreshing=true;
           try{
-            const [roster,operations]=await Promise.all([api("/api/contacts"),api("/api/contact-actions")]);if(!visible())return;
+            const [roster,operations,identities]=await Promise.all([api("/api/contacts"),api("/api/contact-actions"),api("/api/identities")]);if(!visible())return;
+            showIdentities(identities);
             list.replaceChildren();const latest=new Map();for(const j of operations){if(!latest.has(j.peer))latest.set(j.peer,j)}
             for(const c of roster){
               const item=elt("div",undefined,"contact-item"),line=elt("div",undefined,"row");
@@ -132,7 +151,7 @@ async function render(){
             if(!operations.length)jobs.append(elt("p",tr("暂无操作","No operations"),"muted"))
           }catch(err){if(visible())notice(err.message)}finally{refreshing=false}
         }
-        refresh();contactTimer=setInterval(()=>{if(visible()&&!document.hidden)refresh()},5000)
+        showIdentities(ids);refresh();contactTimer=setInterval(()=>{if(visible()&&!document.hidden)refresh()},5000)
       }
       tabs.append(btn(tr("房间","Rooms"),showRooms),btn(tr("联系人与身份","Contacts & identities"),showContacts));showRooms();
     }else{
