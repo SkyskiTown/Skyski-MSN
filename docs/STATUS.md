@@ -53,13 +53,14 @@
 - [跨平台 CI #50620312524](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50620312524)
 - [最终代码修订 CI #50620552043](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50620552043)
 
-第十二批（代码阶段）：MSN 与 Telegram 双方绑定、撤销及互联管理界面已实现；真实网络验收需要用户在测试机器人私聊发送明确的绑定请求。验证码仅存哈希，不进入 Skyski-MSN 聊天历史或待发队列，私聊控制答复直接发送，不确定时不自动重发。发起方指定准确账号，目标必须从独立的已验证平台会话提交验证码；错账号、过期、重用、既有平台冲突、MSN 屏蔽、请求已取消时拒绝。解绑或身份组变更会撤销相关待验证请求。Minecraft > Telegram > MSN 的名称优先、未绑定原名、历史不改写均有本地回归测试；Minecraft 仅可信适配器契约及模拟测试，未真实连接 TGBridge。77 项本地测试及 JS 语法检查通过；Windows/Linux Python 3.11/3.12 与 Docker 五项 CI 全部通过。真实双端专项工作流待用户测试指令。
+第十二批：MSN 与 Telegram 双方绑定、撤销及互联管理界面已实现。验证码仅存哈希，不进入 Skyski-MSN 聊天历史或待发队列，私聊控制答复直接发送，不确定时不自动重发。发起方指定准确账号，目标必须从独立的已验证平台会话提交验证码；错账号、过期、重用、既有平台冲突、MSN 屏蔽、请求已取消时拒绝。解绑或身份组变更会撤销相关待验证请求。Minecraft > Telegram > MSN 的名称优先、未绑定原名、历史不改写均有本地回归测试；Minecraft 仅可信适配器契约及模拟测试，未真实连接 TGBridge。77 项本地测试及 JS 语法检查通过；Windows/Linux Python 3.11/3.12 与 Docker 五项 CI 全部通过。2026-12-20 Windows 真实双端专项验收通过：用户实际通过 Telegram 机器人私聊发起绑定至专用 MSN 账号，真实 Telegram API 私聊返回一次性验证码，错误的独立已认证 MSN 账号实际私聊提交后被拒绝，指定 MSN 账号实际提交并成功绑定。真实 MSN `/identity` 响应核对 Telegram 名称优先、重复验证码被拒绝；核对机器人数据库中无控制指令/验证码的历史或发送任务，随后解除临时绑定。未向群聊发送消息、未确认其他 Telegram 更新、未修改联系人名单。真实验收的是 Telegram 发起、MSN 接受路径；MSN 发起、Telegram 接受路径已通过离线测试，尚待真实联机验收。
+- [真实身份绑定验收 #50621971789](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50621971789)
 - [跨平台 CI #50621801792](https://github.com/SkyskiTown/Skyski-MSN/actions/runs/50621801792)
 
 ## 尚未完成 / Not accepted
 - **持续运行验收。** 两个真实 Telegram 群的双向通信与隔离、真实 CrossTalk 离线状态/补发、SQLite 队列恢复及 MSN 监督器自动重连已通过；Telegram 网络故障恢复或完整生产常驻服务尚未验收。
 - 联系人管理页面浏览器视觉交互及生产常驻调度验收。MSN 协议不提供稳定的全局消息 ID；重连跨会话的重复消息不保证识别。
 - Telegram worker 的真实网络故障恢复、发送限速与防回环的完整实机验收；待发容量为 10,000 条，达到上限时记录故障，不宣称已送达。
-- 现有 TGBridge API/配置兼容、MC 端身份验证及实际三端绑定、MSN ↔ Telegram 真实绑定专项、Console SSO/二步验证/停用联动；Web 历史分页/搜索等完整交互。
+- 现有 TGBridge API/配置兼容、MC 端身份验证及实际三端绑定、MSN 发起 → Telegram 接受路径的真实绑定专项、Console SSO/二步验证/停用联动；Web 历史分页/搜索等完整交互。
 - Windows 一键安装及自启、正式 Linux 部署、健康监控及完整日志管理。
 - 历史永久保留指数据库不主动清理聊天记录；不等于备份保障。已开始的网络发送可能在暂停/退出时仍然完成，待发队列则会取消。

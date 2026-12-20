@@ -8,7 +8,7 @@
 
 1. Live three-account CrossTalk login, roster, bidirectional private messages, room fanout and isolation passed; live bidirectional relay using a dedicated Telegram test group passed; real CrossTalk offline catch-up, restart persistence, and supervised reconnect after a real socket interruption also passed; two live Telegram groups and their isolation passed; verify sustained two-worker operation and remaining administration and integration requirements.
 2. Contact add/remove/block/unblock via the Web API and verified automatic addition passed live checks; browser interaction and sustained runtime remain to be accepted.
-3. MSN–Telegram binding, unlinking and name priority are implemented; dedicated live acceptance is pending. A trusted Minecraft server adapter, actual TGBridge interoperability and Console SSO/MFA remain pending.
+3. MSN–Telegram binding, unlinking and name priority are implemented; the real Telegram-initiated MSN-accepted flow passed; reverse initiation passed offline tests and remains pending live acceptance. A trusted Minecraft server adapter, actual TGBridge interoperability and Console SSO/MFA remain pending.
 4. Independently accept resilience, Windows installation and Linux deployment.
 
 ## Scope
