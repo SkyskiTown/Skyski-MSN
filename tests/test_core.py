@@ -203,5 +203,40 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(self.r.claim("msn"))
 
 
+    def test_deferred_target_does_not_starve_others_and_keeps_order(self):
+        self.r.admin_reply(ALICE,"first")
+        self.r.admin_reply(ALICE,"second")
+        self.r.admin_reply(BOB,"other")
+        first=self.r.claim("msn")
+        self.assertEqual(first.body,"first")
+        self.r.defer(first,delay_seconds=30)
+        other=self.r.claim("msn")
+        self.assertEqual(other.body,"other")
+        self.r.finish(other.id,"sent")
+        self.assertIsNone(self.r.claim("msn"))
+        self.r.close()
+        self.r=Router(self.db,clock=lambda:self.clock)
+        self.r.register_contact(ALICE,"Alice",eligible=True,online=True)
+        self.assertIsNone(self.r.claim("msn"))
+        self.clock+=30
+        self.assertEqual([body for _,body in self.drain("msn")],["first","second"])
+
+    def test_migrate_v1_database_preserves_existing_messages(self):
+        self.r.admin_reply(ALICE,"keep")
+        self.r.close()
+        db=sqlite3.connect(self.db)
+        try:
+            db.execute("ALTER TABLE outbox DROP COLUMN retry_at")
+            db.execute("PRAGMA user_version=1")
+            db.commit()
+        finally:
+            db.close()
+        self.r=Router(self.db,clock=lambda:self.clock)
+        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0],2)
+        self.assertEqual(self.r.admin_history("private",ALICE)[0]["body"],"keep")
+        self.r.register_contact(ALICE,"Alice",eligible=True,online=True)
+        self.assertEqual(self.r.claim("msn").body,"keep")
+
+
 if __name__=="__main__":
     unittest.main()

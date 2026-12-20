@@ -3,6 +3,10 @@ from typing import Protocol
 from .core import Router
 
 
+class DeliveryNotAttempted(RuntimeError):
+    """A driver can prove no message frame was sent; safe to defer."""
+
+
 class MSNDriver(Protocol):
     # Driver must obtain the authenticated roster from CrossTalk, and confirm
     # the intended private peer before writing; only a protocol ACK is True.
@@ -30,6 +34,9 @@ class MSNAdapter:
             result=self.driver.send_private(delivery.target,delivery.body)
             if type(result) is not bool:
                 raise RuntimeError("msn_ack_invalid")
+        except DeliveryNotAttempted:
+            self.router.defer(delivery,delay_seconds=5)
+            raise
         except BaseException:
             self.router.finish(delivery.id,"unknown")
             raise

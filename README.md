@@ -2,14 +2,14 @@
 
 [English](README.en.md) | [需求与验收标准](docs/REQUIREMENTS.md) | [开发状态](docs/STATUS.md)
 
-> **开发中，尚不可上线。** 当前版本是全新实现的离线开发基础。已实现房间路由、持久队列、Web 管理基础和 Telegram 群组 API 适配器；尚未完成 CrossTalk 真实登录、联系人同步及全链路联调。没有使用旧版实现。
+> **实验性开发版本，尚不可上线。** 已实现房间路由、持久队列、本机 Web 管理、CrossTalk MSNP9/TWN 登录及会话驱动、Telegram 群组适配器与运行监督器。协议测试已覆盖本地 Socket 收发与模拟 Telegram API，但未连接真实机器人账号和群聊验证。没有使用旧版实现。
 
 ## 下一步计划
 
-1. 完成真实 CrossTalk 登录认证、服务器重定向、联系人状态、私聊会话生命周期。
-2. 将 Telegram 和 CrossTalk 适配器接入实际运行监督器，使用专用测试群组验证双向转发。
-3. 完成现有 TGBridge、双端身份绑定与 Console SSO/二步验证集成。
-4. 完成管理、自动恢复、Windows 一键安装、Debian Docker 部署及各模块独立验收。
+1. 使用专用 CrossTalk 机器人账号和 Telegram 测试群验证真实登录、Roster 与双向群聊转发，校正实际服务协议差异。
+2. 完成联系人增删、屏蔽、解除屏蔽及身份验证自动添加的 Web 管理流程。
+3. 完成现有 TGBridge、跨端身份绑定与 Console SSO/二步验证集成。
+4. 验收真实断线恢复、Windows 一键安装、Debian Docker 正式部署及其余需求。
 
 ## 用途
 
@@ -39,7 +39,7 @@ export SKYSKI_MSN_ADMIN_KEY="$(python -c 'import secrets; print(secrets.token_he
 python -m skyski_msn serve
 ```
 
-仅从本机访问 http://127.0.0.1:8776 。在另一终端显示刚生成的密钥，登录后可管理本地房间和历史。请勿公开管理端口或密钥。当前管理端使用临时开发密钥，**不是** Console 的统一登录。消息回复只进入本地持久化队列；不会发送到外部。
+仅从本机访问 http://127.0.0.1:8776 。使用同一启动终端环境中的随机密钥，登录后可管理本地房间和历史。请勿公开管理端口或密钥。当前管理端使用临时开发密钥，**不是** Console 的统一登录。使用 `serve` 离线模式时，消息回复只进入本地持久化队列，不会发送到外部。
 
 ## Debian / Linux Docker（开发）
 
@@ -53,5 +53,29 @@ python -m skyski_msn preflight-telegram --bot-id YOUR_BOT_ID --group-id YOUR_NEG
 ```
 
 将占位符替换成自己的机器人 ID / 群组 ID，通过环境变量 `SKYSKI_TELEGRAM_TOKEN` 提供 Telegram Token。CrossTalk 预检查只进行 Dispatch 协议版本协商，不登录；Telegram 预检查不取走更新、不修改 webhook、不发消息。预检查成功不代表实机互联成功。请使用独立的测试账号与群组。
+
+## 实验性联机（尚未实服验收）
+
+仅使用专用测试账号及群组；不要使用日常账号密码，不要将密钥写进 Git、命令行参数、截图或日志。CrossTalk 官方主页发布过账号安全事故与重置密码公告，注册/登录前应查看最新服务说明。历史 MSNP9 通知与聊天线路为明文 TCP；仅 Passport 密码认证使用证书验证的 HTTPS。**不提供端到端加密保证。**
+
+1. 先用 `serve` 创建并启用测试房间，配置真实 Telegram 群组负数 ID，然后停止 `serve`。
+2. 在本机私密环境中设置 `SKYSKI_CROSSTALK_ACCOUNT`（机器人账号）、`SKYSKI_CROSSTALK_PASSWORD`、`SKYSKI_TELEGRAM_TOKEN` 和 `SKYSKI_MSN_ADMIN_KEY`。不要把真实值提交仓库。确认机器人具有读取测试群消息和发送消息的权限。
+3. 执行真实账号登录检查（会登录并更新在线状态，但不发送消息；这不是只读探测）：
+
+```sh
+python -m skyski_msn check-crosstalk-login --acknowledge-legacy-plaintext
+```
+
+4. 登录检查通过后，使用真实机器人数字 ID 替换占位符，并在测试群启动实验性互联：
+
+```sh
+python -m skyski_msn run --bot-id YOUR_BOT_ID --acknowledge-legacy-plaintext
+```
+
+`run` 启动前核验所有已启用群组，拒绝话题、频道、私聊，以及未预检查的群组。有新启用群组时先停止程序，在离线管理端配置后重新启动。管理员界面仍仅本机临时密钥。失败状态不会冒充送达；明确未发送的请求进入延迟队列，不确定结果不会自动重发。服务端拒绝账号密码时停止自动重试，等待人工检查。
+
+默认使用官方主站指南的 `.xyz` 服务配置；另有官方轻量站指南的 `.gay` 配置，可显式指定 `--crosstalk-profile gay`。如果服务重定向给独立后端 IP，默认拒绝未知地址；仅在独立核实其属于 CrossTalk 后通过 `--approved-server-ip` 指定。不会跳过 TLS 验证或自动向陌生 Passport 域名发送密码。
+
+详细见 [连接设计及验收限制](docs/PROTOCOL.md)。
 
 旧版分支保留在 `archive/outdated/main` 和 `archive/outdated/develop`。正式版尚未发布。

@@ -9,9 +9,10 @@ from .core import RuleError
 
 
 class TelegramFailure(RuntimeError):
-    def __init__(self, reason, *, rejected=False, retry_after=0):
+    def __init__(self, reason, *, rejected=False, retry_after=0, not_attempted=False):
         super().__init__(reason)
         self.reason, self.rejected, self.retry_after = reason, rejected, retry_after
+        self.not_attempted=not_attempted
 
 
 def positive(value):
@@ -46,6 +47,7 @@ class TelegramBot:
         self.bridges=frozenset(bridge_bot_ids)
         self._request=request or self._https
         self.ready=False
+        self.approved_groups=frozenset()
 
     def _https(self,method,params,timeout):
         connection=http.client.HTTPSConnection("api.telegram.org",443,timeout=timeout,
@@ -75,7 +77,10 @@ class TelegramBot:
         if status==429:
             delay=doc.get("parameters",{}) if isinstance(doc,dict) else {}
             delay=delay.get("retry_after") if isinstance(delay,dict) else None
-            raise TelegramFailure("telegram_rate_limit",retry_after=delay if type(delay) is int and 1<=delay<=86400 else 30)
+            raise TelegramFailure("telegram_rate_limit",
+                                  retry_after=delay if type(delay) is int and 1<=delay<=86400 else 30,
+                                  not_attempted=(method=="sendMessage" and isinstance(doc,dict)
+                                    and doc.get("ok") is False and doc.get("error_code")==429))
         if not isinstance(doc,dict):
             raise TelegramFailure("telegram_response_invalid")
         if status!=200:
@@ -91,6 +96,7 @@ class TelegramBot:
     def preflight(self, chats=()):
         """Explicit read-only checks; no getUpdates, message or webhook mutation."""
         self.ready=False
+        self.approved_groups=frozenset()
         own=self._call("getMe",{})
         if (not isinstance(own,dict) or type(own.get("id")) is not int or own["id"]!=self.id
             or own.get("is_bot") is not True):
@@ -113,6 +119,7 @@ class TelegramBot:
                 raise TelegramFailure("telegram_not_member")
             if own.get("can_read_all_group_messages") is not True and member.get("status") not in ("administrator","creator"):
                 raise TelegramFailure("telegram_privacy_mode")
+        self.approved_groups=frozenset(chats)
         self.ready=True
         return {"identity_verified":True,"webhook_active":False,"groups_checked":len(chats),
                 "bot_to_bot_capability_reported":own.get("can_communicate_with_bots") is True}
@@ -138,7 +145,7 @@ class TelegramBot:
             return None
         chat,sender=m["chat"],m["from"]
         if (chat.get("type") not in ("group","supergroup") or not group_id(chat.get("id")) or
-            chat.get("is_forum") is True or m.get("is_topic_message") is True or "message_thread_id" in m or
+            chat.get("id") not in self.approved_groups or chat.get("is_forum") is True or m.get("is_topic_message") is True or "message_thread_id" in m or
             "sender_chat" in m or not positive(m.get("message_id")) or
             not positive(sender.get("id")) or sender["id"]==self.id or not isinstance(m.get("text"),str)):
             return None
@@ -152,6 +159,17 @@ class TelegramBot:
         if (not self.ready or not group_id(chat) or not isinstance(text,str) or not text.strip() or
             len(text.encode("utf-16-le"))//2>4096):
             raise TelegramFailure("telegram_invalid_group_send",rejected=True)
+        if chat not in self.approved_groups:
+            raise TelegramFailure("telegram_group_not_preflighted",not_attempted=True)
+        # Recheck the chat type before sending; a negative ID alone is not
+        # enough to distinguish a channel, plain group, or a forum.
+        try:
+            info=self._call("getChat",{"chat_id":chat})
+            if (not isinstance(info,dict) or info.get("id")!=chat or info.get("type") not in ("group","supergroup")
+                or info.get("is_forum") is True):
+                raise TelegramFailure("telegram_not_plain_group")
+        except TelegramFailure as exc:
+            raise TelegramFailure(exc.reason,retry_after=exc.retry_after,not_attempted=True) from None
         # No thread ID, reply target, parse mode or private-chat destination.
         result=self._call("sendMessage",{"chat_id":chat,"text":text,"link_preview_options":{"is_disabled":True}})
         if (not isinstance(result,dict) or not positive(result.get("message_id")) or
@@ -191,6 +209,9 @@ class GroupAdapter:
         try:
             self.bot.send(int(delivery.target),delivery.body)
         except TelegramFailure as exc:
+            if exc.not_attempted:
+                self.router.defer(delivery,delay_seconds=max(5,exc.retry_after))
+                raise
             self.router.finish(delivery.id,"rejected" if exc.rejected else "unknown")
             if not exc.rejected:
                 raise

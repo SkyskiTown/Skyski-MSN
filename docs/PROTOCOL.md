@@ -1,0 +1,26 @@
+# CrossTalk direct transport / 直接连接
+
+## Reference material
+- CrossTalk official main patching guide: https://www.crosstalk.im/guides/patching
+- CrossTalk lightweight patching guide: https://diet.crosstalk.im/guides/patching
+- CrossTalk service notices: https://www.crosstalk.im/
+- MSNP historical authentication: https://wiki.nina.chat/wiki/Protocols/MSNP/MSNP8/Authentication
+- TWN: https://wiki.nina.chat/wiki/Protocols/MSNP/Tweener
+- Roster: https://wiki.nina.chat/wiki/Protocols/MSNP/MSNP8/Getting_Details
+- Challenges: https://wiki.nina.chat/wiki/Protocols/MSNP/MSNP8/Challenges
+- Switchboards: https://wiki.nina.chat/wiki/Protocols/MSNP/MSNP8/SBAuthentication
+- MSNP9 extensions: https://www.hypothetic.org/docs/msn/research/msnp9.php
+- Telegram Bot API: https://core.telegram.org/bots/api
+
+The protocol documentation is historical. The implementation is original, not a copied legacy client and not a standalone MSN server. These references do not prove that the current service accepts every command or authentication field.
+
+## Design
+- Explicit profile selected from the two official guides. Login uses a trusted TLS Nexus, then the same approved Passport hostname. Credentials never follow an arbitrary redirect. Historical TWN tickets and chat are still transmitted over unencrypted legacy MSNP sockets, not end-to-end encrypted.
+- Limit notification and switchboard connection targets to public IPv4 addresses resolved from the selected CrossTalk service domain or independently verified IPs explicitly approved by the operator; do not trust arbitrary NS-provided targets. Current service may require additional independently verified backends or a separately verified Passport endpoint. Do not disable these checks as a convenience.
+- Negotiate MSNP9, login, commit a complete roster snapshot and then act on presence and list updates. A partial roster cannot revoke existing data. Eligibility requires the contact to be on the robot's forward list and not blocked. Reverse-only contact requests never automatically grant room access. Server-confirmed contact-management operations exist at the protocol level; Web management and double-sided automatic addition are pending.
+- One authenticated private switchboard per eligible contact with bounded handles, text frames and ACK/NAK. No group switchboard is bridged. The runtime generates per-driver unique event IDs; the legacy protocol has no reliable global stable incoming message identifier for cross-session deduplication.
+- Separate Telegram and MSN workers use the transactional router and persistent delayed queue. Known pre-send failures or explicit structured Telegram rate-limit responses may safely return to the pending state. An ambiguous write/response is recorded unknown and is not automatically repeated. Group target validation occurs at startup and immediately before sending. A newly enabled group requires fresh startup validation.
+- The web development key and plaintext legacy transport are not appropriate for production without additional safeguards.
+
+## Verification boundary
+Local tests exercise protocol frames over a real local socketpair and a deterministic HTTP fixture. They do not prove that CrossTalk's public service accepted login, that Telegram delivered a message, or that Minecraft/TGBridge is connected. Real validation requires a reachable network, dedicated CrossTalk robot account, a dedicated Telegram bot and separate test group(s), plus actual service observations. The development runner did not resolve the CrossTalk dispatch host, and no real account secrets were supplied.

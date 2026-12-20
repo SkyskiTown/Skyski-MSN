@@ -122,7 +122,7 @@ class Router:
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")
-            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2):
                 raise RuleError("unsupported_schema")
             self.db.executescript("""
             CREATE TABLE IF NOT EXISTS rooms(
@@ -160,9 +160,11 @@ class Router:
               membership INTEGER REFERENCES memberships(id),
               platform TEXT NOT NULL CHECK(platform IN ('msn','telegram')),
               target TEXT NOT NULL, body TEXT, created INTEGER NOT NULL,
-              state TEXT NOT NULL CHECK(state IN ('pending','sending','sent','unknown','rejected','cancelled','expired')));
+              state TEXT NOT NULL CHECK(state IN ('pending','sending','sent','unknown','rejected','cancelled','expired')),
+              retry_at INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS pending_delivery ON outbox(platform,state,id);
             CREATE INDEX IF NOT EXISTS outbox_member ON outbox(membership,state,id);
+            CREATE INDEX IF NOT EXISTS outbox_order ON outbox(platform,target,state,id);
             CREATE TABLE IF NOT EXISTS held_identity(
               platform TEXT NOT NULL CHECK(platform IN ('msn','telegram','minecraft')),
               identity TEXT NOT NULL, name TEXT NOT NULL, person TEXT NOT NULL,
@@ -174,9 +176,11 @@ class Router:
             CREATE TABLE IF NOT EXISTS attempts(account TEXT PRIMARY KEY, window INTEGER NOT NULL, count INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS cursor(bot INTEGER PRIMARY KEY, offset INTEGER NOT NULL, observed INTEGER);
             CREATE TABLE IF NOT EXISTS faults(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created INTEGER NOT NULL);
-            PRAGMA user_version=1;
             """)
             with self.tx() as db:
+                if "retry_at" not in {col["name"] for col in db.execute("PRAGMA table_info(outbox)")}:
+                    db.execute("ALTER TABLE outbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0")
+                db.execute("PRAGMA user_version=2")
                 db.execute("UPDATE outbox SET state='unknown',body=NULL WHERE state='sending'")
                 db.execute("UPDATE contacts SET online=0")
         except BaseException:
@@ -247,25 +251,53 @@ class Router:
                 self._cancel(db, "room=?", (key,))
             self._maintain(db)
 
+    def _set_contact(self,db,peer,name,eligible,online):
+        db.execute("""INSERT INTO contacts VALUES(?,?,?,?)
+          ON CONFLICT(address) DO UPDATE SET name=excluded.name,
+          eligible=excluded.eligible,online=excluded.online""",
+          (peer,label(name),int(eligible),int(eligible and online)))
+        if eligible:
+            self._observed_name(db,"msn",peer,name)
+        else:
+            self._leave(db,peer)
+            self._cancel(db,"platform='msn' AND target=?",(peer,))
+
     def register_contact(self, peer, name, *, eligible, online):
         """Only a trusted authenticated MSN roster adapter may call this."""
-        peer = address(peer)
+        peer=address(peer)
         if type(eligible) is not bool or type(online) is not bool:
             raise RuleError("invalid_contact")
         with self.tx() as db:
-            # Apply expiry while a previously offline recipient is still
-            # marked offline, before accepting its fresh online presence.
             self._maintain(db)
-            db.execute("""INSERT INTO contacts VALUES(?,?,?,?)
-              ON CONFLICT(address) DO UPDATE SET name=excluded.name,
-              eligible=excluded.eligible,online=excluded.online""",
-              (peer,label(name),int(eligible),int(eligible and online)))
-            if eligible:
-                self._observed_name(db,"msn",peer,name)
-            if not eligible:
-                self._leave(db,peer)
-                self._cancel(db,"platform='msn' AND target=?",(peer,))
+            self._set_contact(db,peer,name,eligible,online)
             self._maintain(db)
+
+    def replace_roster(self,rows):
+        """An authenticated complete snapshot, never an incomplete list.
+
+        Keep historical contact rows, but revoke membership and pending sends
+        for contacts no longer present/eligible on the real service roster.
+        """
+        snapshot={}
+        for peer,name,eligible,online in rows:
+            peer=address(peer)
+            if peer in snapshot or len(snapshot)>=5000 or type(eligible) is not bool or type(online) is not bool:
+                raise RuleError("invalid_roster_snapshot")
+            snapshot[peer]=(name,eligible,online)
+        with self.tx() as db:
+            self._maintain(db)
+            for old in db.execute("SELECT address,name FROM contacts").fetchall():
+                if old["address"] not in snapshot:
+                    self._set_contact(db,old["address"],old["name"],False,False)
+            for peer,(name,eligible,online) in snapshot.items():
+                self._set_contact(db,peer,name,eligible,online)
+            self._maintain(db)
+
+    def transport_fault(self,kind):
+        if not isinstance(kind,str) or not re.fullmatch(r"[a-z0-9_]{1,80}",kind):
+            raise RuleError("invalid_fault")
+        with self.tx() as db:
+            self._fault(db,kind)
 
     def disconnect_contacts(self):
         with self.tx() as db:
@@ -543,11 +575,32 @@ class Router:
                 where="""AND EXISTS(SELECT 1 FROM contacts c WHERE c.address=outbox.target AND c.eligible=1 AND c.online=1)"""
             else:
                 where="""AND EXISTS(SELECT 1 FROM rooms r WHERE r.id=outbox.room AND r.enabled=1 AND cast(r.chat AS TEXT)=outbox.target)"""
-            row=db.execute("SELECT * FROM outbox WHERE platform=? AND state='pending' "+where+" ORDER BY id LIMIT 1",(platform,)).fetchone()
+            row=db.execute("""SELECT * FROM outbox WHERE platform=? AND state='pending'
+                AND retry_at<=? AND NOT EXISTS(
+                    SELECT 1 FROM outbox older WHERE older.platform=outbox.platform
+                    AND older.target=outbox.target AND older.id<outbox.id
+                    AND older.state IN ('pending','sending')) """+where+" ORDER BY id LIMIT 1",
+                (platform,self.now())).fetchone()
             if not row:
                 return None
             db.execute("UPDATE outbox SET state='sending',body=NULL WHERE id=?",(row["id"],))
             return Dispatch(row["id"],platform,row["target"],row["body"])
+
+    def defer(self,delivery,*,delay_seconds=0):
+        """Only a transport proving a send was never attempted may call this."""
+        if not isinstance(delivery,Dispatch) or type(delay_seconds) is not int or not 0<=delay_seconds<=86400:
+            raise RuleError("invalid_delivery")
+        with self.tx() as db:
+            changed=db.execute("""UPDATE outbox SET state='pending',body=?,retry_at=?
+                WHERE id=? AND state='sending' AND platform=? AND target=?""",
+                (delivery.body,self.now()+delay_seconds,delivery.id,delivery.platform,delivery.target)).rowcount
+            if changed!=1:
+                raise RuleError("delivery_not_claimed")
+            self._maintain(db)
+            row=db.execute("SELECT platform,target FROM outbox WHERE id=?",(delivery.id,)).fetchone()
+            if row["platform"]=="msn" and not db.execute(
+                "SELECT 1 FROM contacts WHERE address=? AND eligible=1",(row["target"],)).fetchone():
+                self._cancel(db,"id=?",(delivery.id,))
 
     def finish(self,ident,state):
         if state not in ("sent","unknown","rejected"):

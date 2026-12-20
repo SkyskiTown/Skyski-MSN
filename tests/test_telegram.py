@@ -99,3 +99,30 @@ class TelegramTests(unittest.TestCase):
         with self.assertRaises(TelegramFailure):
             GroupAdapter(self.bot,self.r).poll_once()
         self.assertEqual(self.r.cursor_plan(123),0)
+
+    def test_unapproved_group_and_changed_forum_never_sent(self):
+        self.bot.preflight([-100])
+        with self.assertRaises(TelegramFailure):
+            self.bot.send(-999,"unapproved")
+        self.r.receive_msn("2","a@example.invalid","queued")
+        self.api.forum=True
+        with self.assertRaisesRegex(TelegramFailure,"telegram_not_plain_group"):
+            GroupAdapter(self.bot,self.r).send_one()
+        self.assertFalse(any(m=="sendMessage" for m,_ in self.api.calls))
+        self.assertEqual(self.r.status()["deliveries"]["pending"],1)
+
+    def test_explicit_rate_limit_requeues_not_ambiguous(self):
+        self.bot.preflight([-100])
+        self.r.receive_msn("2","a@example.invalid","queued")
+        self.api.failure=(429,b'{"ok":false,"error_code":429,"parameters":{"retry_after":12}}')
+        adapter=GroupAdapter(self.bot,self.r)
+        with self.assertRaises(TelegramFailure) as caught:
+            adapter.send_one()
+        self.assertEqual(caught.exception.retry_after,12)
+        self.assertEqual(self.r.status()["deliveries"]["pending"],1)
+        self.api.failure=None
+        self.assertFalse(adapter.send_one())
+        now=self.r.now()
+        self.r.clock=lambda:now+12
+        self.assertTrue(adapter.send_one())
+        self.assertEqual(self.r.status()["deliveries"]["sent"],2)

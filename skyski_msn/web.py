@@ -12,12 +12,12 @@ CSP="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'
 
 
 class AdminServer(HTTPServer):
-    def __init__(self,router,key,port=8776):
+    def __init__(self,router,key,port=8776,*,runtime=None):
         if not isinstance(key,str) or not 32<=len(key)<=128 or not key.isascii() or any(not 33<=ord(c)<=126 for c in key):
             raise ValueError("admin_key_required")
         if type(port) is not int or not 0<=port<=65535:
             raise ValueError("invalid_port")
-        self.router,self.key=router,key
+        self.router,self.key,self.runtime=router,key,runtime
         super().__init__(("127.0.0.1",port),Handler)
 
     @property
@@ -82,6 +82,8 @@ class Handler(BaseHTTPRequestHandler):
             if route.path=="/api/status":
                 data={**router.status(),"crosstalk":"not_connected","telegram":"not_connected",
                       "console":"not_integrated"}
+                if self.server.runtime is not None:
+                    data.update(self.server.runtime.status())
             elif route.path=="/api/rooms":
                 data=router.rooms()
             elif route.path=="/api/contacts":
@@ -125,6 +127,8 @@ class Handler(BaseHTTPRequestHandler):
                 required={"key","name","chat","mode","enabled","replay_seconds","replay_limit"}
                 if not required<=set(data) or not set(data)<=required|{"code"}:
                     raise ValueError()
+                if self.server.runtime is not None and data["enabled"] is True and data["chat"] not in self.server.runtime.approved_groups:
+                    raise RuleError("new_group_requires_restart_and_preflight")
                 router.save_room(**data)
                 result={"ok":True}
             elif self.path=="/api/private-reply":

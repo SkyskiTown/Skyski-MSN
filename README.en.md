@@ -2,14 +2,14 @@
 
 [简体中文](README.md) | [Requirements](docs/REQUIREMENTS.md) | [Development status](docs/STATUS.md)
 
-**Development version — not production-ready.** This is a clean rewrite. The router, durable queue, local administrator UI, Telegram group API adapter and private MSN Switchboard primitives are implemented with offline tests. CrossTalk login, live roster synchronization, end-to-end relay, TGBridge and Console integration still require implementation and real-service validation.
+**Experimental development version — not production-ready.** The clean rewrite includes a direct CrossTalk MSNP9/TWN driver, roster synchronization, private Switchboard management, Telegram group adapter, durable router and supervised runtime. Local protocol/socket and simulated API tests are not live CrossTalk or Telegram validation.
 
 ## Next steps
 
-1. Implement and verify CrossTalk authentication, notification sessions, roster and private conversations.
-2. Connect adapters to a supervised runtime and test real bidirectional messaging in a dedicated Telegram group.
+1. Verify real CrossTalk authentication, roster and bidirectional relay using a dedicated test account and groups.
+2. Finish Web contact add/remove/block/unblock and verified automatic additions.
 3. Verify existing TGBridge integration, end-user identity binding, and Console SSO/MFA.
-4. Finish and independently accept management, resilience, Windows installation and Linux deployment.
+4. Independently accept resilience, Windows installation and Linux deployment.
 
 ## Scope
 
@@ -44,5 +44,20 @@ Open http://127.0.0.1:8776 and enter the generated key. Never expose this local 
 For Linux Docker, provide the same private environment variable and run `docker compose up -d --build`. Host networking and the private named volume are intended for Linux local development only. Use native Python on Windows. Container verification is a CI job; no Docker run was performed in the local coding environment.
 
 Read-only probes: `python -m skyski_msn preflight-crosstalk` and `python -m skyski_msn preflight-telegram --bot-id YOUR_BOT_ID --group-id YOUR_NEGATIVE_GROUP_ID` (provide your real IDs and the token via `SKYSKI_TELEGRAM_TOKEN`). The first negotiates a protocol version, not login; the second reads bot/group configuration without consuming updates or sending messages. Neither is an end-to-end test.
+
+## Experimental live run (unverified against production)
+
+Use only dedicated test accounts/groups. The official CrossTalk homepage has published an account security incident and password-reset notice; review the service status before logging in. Legacy notification/switchboard transport is plaintext; only Passport password exchange uses verified HTTPS. Never reuse a personal password or publish credentials.
+
+Configure an enabled Telegram test room in the offline administration UI then stop it. Privately set the environment variables `SKYSKI_CROSSTALK_ACCOUNT`, `SKYSKI_CROSSTALK_PASSWORD`, `SKYSKI_TELEGRAM_TOKEN`, and `SKYSKI_MSN_ADMIN_KEY`. Do not put actual tokens/passwords into repository files or command arguments. Make sure the Telegram bot can read and send group messages.
+
+```sh
+python -m skyski_msn check-crosstalk-login --acknowledge-legacy-plaintext
+python -m skyski_msn run --bot-id YOUR_BOT_ID --acknowledge-legacy-plaintext
+```
+
+The login check actually signs in and sets presence but sends no chat. The live run validates all enabled Telegram group destinations before logging into CrossTalk; a new enabled group requires restart and preflight. The default CrossTalk profile is the official main guide's .xyz endpoint; the official lightweight guide's .gay profile is an explicit option. Any additional legacy backend IP must be independently verified and explicitly approved with `--approved-server-ip`. Untrusted Passport redirects and TLS verification failures are never bypassed.
+
+See [protocol design and verification limits](docs/PROTOCOL.md).
 
 The previous implementation remains in `archive/outdated/main` and `archive/outdated/develop`. No production release has been made.

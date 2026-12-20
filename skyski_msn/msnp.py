@@ -17,12 +17,16 @@ DISPATCH_HOST="ms.msgrsvcs.ctsrv.xyz"
 DISPATCH_PORT=1863
 MAX_LINE=4096
 MAX_PAYLOAD=65536
-PAYLOAD_COMMANDS=frozenset(("MSG","NOT","IPG","GCF","UBX"))
+PAYLOAD_COMMANDS=frozenset(("MSG","NOT","IPG","GCF","UBX","QRY","PAG","PGD"))
 MIME=b"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n"
 
 
 class WireError(RuntimeError):
     pass
+
+
+class WireIdle(WireError):
+    """No complete frame yet; buffered data is preserved."""
 
 
 @dataclass(frozen=True)
@@ -63,7 +67,7 @@ class Decoder:
                 or any(not token or any(ord(c)<33 or ord(c)>126 for c in token) for token in tokens)):
                 raise WireError("invalid_command")
             command,args=tokens[0],tuple(tokens[1:])
-            if command not in PAYLOAD_COMMANDS:
+            if command not in PAYLOAD_COMMANDS or (command=="QRY" and len(args)==1):
                 return Frame(command,args)
             if not args or not re.fullmatch(r"[0-9]{1,6}",args[-1]) or int(args[-1])>MAX_PAYLOAD:
                 raise WireError("payload_limit")
@@ -138,11 +142,13 @@ class Wire:
                 return frame
             remaining=deadline-time.monotonic()
             if remaining<=0:
-                raise WireError("frame_timeout")
+                raise WireIdle("frame_timeout")
             self.socket.settimeout(remaining)
             try:
                 raw=self.socket.recv(8192)
-            except (OSError,TimeoutError):
+            except TimeoutError:
+                raise WireIdle("frame_timeout") from None
+            except OSError:
                 raise WireError("read_failed") from None
             if not raw:
                 raise WireError("peer_closed")
@@ -243,12 +249,12 @@ class PrivateSwitchboard:
             raise WireError("unexpected_sender")
         return decode_text(frame.payload)
 
-    def read_text(self):
+    def read_text(self,timeout=5):
         if not self.ready:
             raise WireError("private_chat_not_ready")
         if self.incoming:
             return self.incoming.pop(0)
-        return self._receive(self.wire.read())
+        return self._receive(self.wire.read(timeout))
 
     def send_text(self,text):
         if not self.ready:
