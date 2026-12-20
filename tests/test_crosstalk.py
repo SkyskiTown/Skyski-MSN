@@ -77,6 +77,30 @@ class TestPassport(unittest.TestCase):
         self.assertIn("pwd=a%2Cb%20%25%20%2F%20%E4%B8%AD%E6%96%87",header)
         self.assertEqual(calls[1][1],calls[2][1])
 
+    def test_authentication_info_variant_requires_valid_opaque_ticket(self):
+        for header in (
+            "from-PP='t=fixture&p=fixture'",
+            "da-status=success,from-PP=t=fixture&p=fixture",
+            "Passport1.4,da-status=success,from-PP='t=fixture&p=fixture'",
+            'Passport1.4 da-status=success,from-PP="t=fixture&p=fixture"',
+        ):
+            with self.subTest(header=header):
+                def req(url,headers):
+                    return (200,[("Authentication-Info",header)]) if headers else (200,[("PassportURLs","DALogin=pp.login.ugnet.xyz/login")])
+                self.assertEqual(Passport(request=req).ticket(BOT,"fixture","lc=1033"),"t=fixture&p=fixture")
+        for header in (
+            "Basic from-PP=t=fixture",
+            "da-status=failed,from-PP=t=fixture",
+            "da-status=success",
+            "from-PP='wrong",
+            "from-PP=t=fixture,FROM-PP=t=other",
+        ):
+            with self.subTest(header=header):
+                def req(url,headers):
+                    return (200,[("Authentication-Info",header)]) if headers else (200,[("PassportURLs","DALogin=pp.login.ugnet.xyz/login")])
+                with self.assertRaises(WireError):
+                    Passport(request=req).ticket(BOT,"fixture","lc=1033")
+
     def test_real_discovered_login_host_uses_distinct_tls_connection(self):
         from skyski_msn.passport import Passport
         received=[]

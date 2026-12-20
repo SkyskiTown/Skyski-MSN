@@ -77,7 +77,7 @@ class Runtime:
                 self._fault("msn","session_failed")
                 # Authentication rejection or an untrusted endpoint requires
                 # operator review; do not retry account credentials indefinitely.
-                fatal=str(exc) in ("passport_login_rejected","passport_untrusted_url",
+                fatal=str(exc) in ("passport_login_rejected","passport_status_rejected","passport_untrusted_url",
                     "unsupported_notification_auth","notification_identity_mismatch",
                     "untrusted_legacy_ip","untrusted_legacy_port","untrusted_legacy_endpoint",
                     "crosstalk_server_rejected_911","crosstalk_server_rejected_923")

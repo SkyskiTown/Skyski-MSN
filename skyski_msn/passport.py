@@ -25,7 +25,7 @@ LOGIN_HOSTS = {
     "xyz": frozenset(("pp.login.ugnet.xyz", "ctas.login.ugnet.xyz")),
     "gay": frozenset(("pp.login.ugnet.gay",)),
 }
-_FIELD = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,31}=[!-~]{1,2048}")
+_FIELD = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,31}=[!-~]{1,3000}")
 _SECRET_HEADER = frozenset(("sign-in", "pwd", "orgverb", "orgurl", "from-pp", "da-status"))
 
 
@@ -33,9 +33,16 @@ def fields(value, *, prefix=False):
     if not isinstance(value,str) or not 1 <= len(value) <= 8192 or any(ord(x)<32 or ord(x)>126 for x in value):
         raise WireError("passport_bad_header")
     if prefix:
-        if not value.lstrip().lower().startswith("passport1.4 "):
+        value=value.lstrip()
+        # HTTP Authentication-Info is also emitted by legacy services as
+        # bare parameters. Accept the exact Passport scheme, or parameters
+        # without a scheme; reject another scheme or malformed fields.
+        if value.lower().startswith("passport1.4"):
+            if len(value)<=11 or value[11] not in " ,":
+                raise WireError("passport_bad_scheme")
+            value=value[12:].strip()
+        elif not re.match(r"[A-Za-z][A-Za-z0-9-]{0,31}=",value):
             raise WireError("passport_bad_scheme")
-        value=value.lstrip()[12:]
     result={}
     for part in value.split(","):
         part=part.strip()
@@ -134,9 +141,21 @@ class Passport:
             if status!=200 or "authentication-info" not in headers:
                 raise WireError("passport_login_failed")
             data=fields(headers["authentication-info"],prefix=True)
+            status=data.get("da-status")
+            if status is not None and status not in ("success","'success'",'"success"'):
+                raise WireError("passport_status_rejected")
             token=data.get("from-pp","")
-            if data.get("da-status")!="success" or not re.fullmatch(r"'[!-&(-~]{1,3000}'",token):
+            if not token:
+                raise WireError("passport_ticket_missing")
+            # Some legacy implementations quote the opaque ticket while
+            # others use the unquoted Microsoft grammar. Never alter the
+            # value except removing matching enclosing quotes. The NS must
+            # still independently accept it before login is considered valid.
+            if token[0] in ("'",'"'):
+                if len(token)<3 or token[-1]!=token[0]:
+                    raise WireError("passport_ticket_invalid")
+                token=token[1:-1]
+            if not 1<=len(token)<=3000 or any(ord(c)<33 or ord(c)>126 or c=="," for c in token):
                 raise WireError("passport_ticket_invalid")
-            # The historical from-PP value includes the t= and p= fields.
-            return token[1:-1]
+            return token
         raise WireError("passport_redirect_limit")
