@@ -2,11 +2,11 @@
 
 [English](README.en.md) | [需求与验收标准](docs/REQUIREMENTS.md) | [开发状态](docs/STATUS.md)
 
-> **实验性开发版本，尚不可上线。** 已实现房间路由、持久队列、本机 Web 管理、CrossTalk MSNP9/TWN 登录及会话驱动、Telegram 群组适配器与运行监督器。已在 Windows GitHub Actions 上完成三个专用 CrossTalk 账号的真实登录、互加联系人、非空名单持久化、在线状态、双向私聊收发、房间 /rooms、/join、/switch、/leave 指令、同房间 MSN 联系人转发（真实收到消息，不回显发送者）及跨房间隔离（2026-12-20）；已完成一个真实私密非话题 Telegram 测试群与两位 MSN 联系人的双向群聊转发验收。没有使用旧版实现。
+> **实验性开发版本，尚不可上线。** 已实现房间路由、持久队列、本机 Web 管理、CrossTalk MSNP9/TWN 登录及会话驱动、Telegram 群组适配器与运行监督器。已在 Windows GitHub Actions 上完成三个专用 CrossTalk 账号的真实登录、互加联系人、非空名单持久化、在线状态、双向私聊收发、房间 /rooms、/join、/switch、/leave 指令、同房间 MSN 联系人转发（真实收到消息，不回显发送者）及跨房间隔离（2026-12-20）；已完成两个真实私密非话题 Telegram 测试群与两位 MSN 联系人的双向群聊转发及跨群隔离验收。没有使用旧版实现。
 
 ## 下一步计划
 
-1. 三个专用 CrossTalk 账号已通过真实登录、名单、私聊及多人房间转发/隔离；已完成指定真实 Telegram 测试群双向互联；真实 CrossTalk 离线补发、队列重启恢复及因真实套接字中断的监督器自动重连已验收；下一步验证多 Telegram 群聊隔离及长时间双 worker 运行。
+1. 三个专用 CrossTalk 账号已通过真实登录、名单、私聊及多人房间转发/隔离；已完成指定真实 Telegram 测试群双向互联；真实 CrossTalk 离线补发、队列重启恢复及因真实套接字中断的监督器自动重连已验收；两个真实 Telegram 群聊双向互联与隔离已通过；下一步验证长时间双 worker 运行及其它管理和集成需求。
 2. 完成联系人增删、屏蔽、解除屏蔽及身份验证自动添加的 Web 管理流程。
 3. 完成现有 TGBridge、跨端身份绑定与 Console SSO/二步验证集成。
 4. 验收真实断线恢复、Windows 一键安装、Debian Docker 正式部署及其余需求。
