@@ -15,7 +15,9 @@
 
 ## 验收记录
 第一批：GitHub Actions 五个工作任务通过（Windows/Linux Python 3.11/3.12、Docker 开发服务）。
-第二批：本地 44 项单元/协议集成测试通过。包含真实本地 Socket 登录/名单/收发对测、模拟 Telegram Bot API 群聊双向路由、失败拒绝、延迟重试、重连监督及迁移测试。实际无凭据 CrossTalk 预检查在当前开发环境遇到 DNS 解析失败；没有使用真实账户密码或机器人 Token，没有联机发送消息。第二批 CI 以 GitHub 实际结果为准。
+第二批：本地 44 项单元/协议集成测试通过。包含真实本地 Socket 登录/名单/收发对测、模拟 Telegram Bot API 群聊双向路由、失败拒绝、延迟重试、重连监督及迁移测试。实际无凭据 CrossTalk 预检查在当前开发环境遇到 DNS 解析失败；没有使用真实账户密码或机器人 Token，没有联机发送消息。第二批 GitHub Actions 的 Windows/Linux Python 3.11/3.12 及 Docker 五个任务均已通过。
+
+第三批：GitHub Actions Windows 实际网络检查，.xyz Dispatch DNS、TCP/1863、MSNP9 VER、Passport DNS、证书校验 TLS、Nexus HTTP 200 均通过。实际 Nexus 返回 ctas.login.ugnet.xyz 已加入精确 HTTPS 允许列表，45 项本地测试通过。对该登录地址发送无 Authorization 的 HTTPS 请求时收到 HTTP 500，证明线路可达但不能证明认证成功；无凭据工作流如实失败。另一个 .gay 配置的 DNS 未解析。本次没有使用实际账户密码或发送消息。专用账号测试工作流已准备，配置两项临时 GitHub Actions Secrets 后需要显式触发，正常开发提交不会触发登录。
 
 ## 尚未完成 / Not accepted
 - **真实 CrossTalk 生产服务认证、联系人及真实 Telegram 群组双向联机验收。** 当前实现依据历史协议和服务指南，实际返回格式、登录别名、后台地址等仍可能需校正。

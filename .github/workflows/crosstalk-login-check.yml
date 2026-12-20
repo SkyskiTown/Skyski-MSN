@@ -1,0 +1,38 @@
+name: CrossTalk dedicated account login check
+on:
+  # Only an explicit request-file change on develop triggers the test.
+  # Normal development commits and pull requests cannot trigger it.
+  push:
+    branches: [develop]
+    paths:
+      - 'tools/crosstalk-login.request'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: crosstalk-dedicated-login-check
+  cancel-in-progress: false
+jobs:
+  login-check:
+    if: github.repository == 'SkyskiTown/Skyski-MSN'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Authenticate a dedicated CrossTalk robot and synchronize roster
+        shell: pwsh
+        env:
+          SKYSKI_CROSSTALK_ACCOUNT: ${{ secrets.SKYSKI_CROSSTALK_ACCOUNT }}
+          SKYSKI_CROSSTALK_PASSWORD: ${{ secrets.SKYSKI_CROSSTALK_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:SKYSKI_CROSSTALK_ACCOUNT) -or [string]::IsNullOrEmpty($env:SKYSKI_CROSSTALK_PASSWORD)) {
+            Write-Error "Dedicated account Secrets have not been configured."
+            exit 1
+          }
+          python -m skyski_msn check-crosstalk-login --crosstalk-profile xyz --acknowledge-legacy-plaintext
+          exit $LASTEXITCODE

@@ -24,3 +24,10 @@ The protocol documentation is historical. The implementation is original, not a 
 
 ## Verification boundary
 Local tests exercise protocol frames over a real local socketpair and a deterministic HTTP fixture. They do not prove that CrossTalk's public service accepted login, that Telegram delivered a message, or that Minecraft/TGBridge is connected. Real validation requires a reachable network, dedicated CrossTalk robot account, a dedicated Telegram bot and separate test group(s), plus actual service observations. The development runner did not resolve the CrossTalk dispatch host, and no real account secrets were supplied.
+
+
+## Windows GitHub Actions dedicated login check
+
+The Windows connectivity probe negotiated an actual MSNP9 version on the .xyz dispatch and obtained an actual HTTPS Nexus response. The discovered approved login endpoint returned HTTP 500 to an unauthenticated GET. That is not a login test and is not evidence that the dedicated account is invalid.
+
+The opt-in dedicated login workflow accesses only two temporary repository Actions secrets: `SKYSKI_CROSSTALK_ACCOUNT` and `SKYSKI_CROSSTALK_PASSWORD`. It runs the existing `check-crosstalk-login` command on Windows and prints success counts or fixed error reasons, not credentials, roster names or messages. It does not send a message. Only an explicit change to `tools/crosstalk-login.request` on develop (or manual launch if available) starts the workflow. Remove temporary secrets after verification. Do not put account information into the request file, source, commit messages, or logs.
