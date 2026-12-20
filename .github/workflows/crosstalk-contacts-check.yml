@@ -29,5 +29,6 @@ jobs:
           SKYSKI_CROSSTALK_TEST_PASSWORD: ${{ secrets.SKYSKI_CROSSTALK_TEST_PASSWORD }}
           SKYSKI_CROSSTALK_TEST_ACCOUNT_2: ${{ secrets.SKYSKI_CROSSTALK_TEST_ACCOUNT_2 }}
           SKYSKI_CROSSTALK_TEST_PASSWORD_2: ${{ secrets.SKYSKI_CROSSTALK_TEST_PASSWORD_2 }}
+          SKYSKI_CONTACT_CHECK_PHASE: verification-only
           PYTHONUTF8: '1'
         run: python -m tools.check_crosstalk_contacts

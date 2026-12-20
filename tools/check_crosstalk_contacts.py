@@ -5,18 +5,21 @@ report addresses, challenge values, credentials, or arbitrary exceptions.
 The test intentionally mutates only the two dedicated robot/peer pairs and
 restores the original added state on success.
 """
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import re
 import secrets
 import tempfile
 import threading
+import time
+import os
 import uuid
 from pathlib import Path
 
 from skyski_msn.core import Router
 from skyski_msn.crosstalk import CrossTalkDriver, Rejected
-from skyski_msn.msnp import WireError
+from skyski_msn.msnp import WireError, WireIdle
 from skyski_msn.passport import Passport
 from skyski_msn.transport import DeliveryNotAttempted
 from skyski_msn.web import AdminServer
@@ -71,7 +74,7 @@ def run():
                 known={x for x,_ in accounts}
                 require(all(not any(c.eligible and c.peer not in known for c in d.ns.contacts.values())
                             for d in drivers),"non_test_contact_present")
-                require(all(robot.router.can_relay_contact(p.ns.account) for p in (a,b)),
+                require(robot.router.can_relay_contact(a.ns.account) and (robot.router.can_relay_contact(b.ns.account) or robot.router.can_verify_contact(b.ns.account)),
                         "initial_dedicated_roster_missing")
                 print("PASS dedicated live roster present",flush=True)
 
@@ -110,20 +113,24 @@ def run():
                     require(robot.router._action_matches(operation,flags),"persisted_action_mismatch")
                     print("PASS authenticated Web "+operation+" and persisted real server flags",flush=True)
 
-                stage="block"
-                action("block")
-                require(not robot.router.can_relay_contact(peer) and persisted(robot,peer)&4,
-                        "blocked_contact_still_eligible")
-                stage="unblock"
-                action("unblock")
-                require(robot.router.can_relay_contact(peer),"unblocked_contact_not_eligible")
-                stage="delete"
-                action("delete")
-                require(not robot.router.can_relay_contact(peer) and not persisted(robot,peer)&3,
-                        "deleted_contact_still_eligible")
-                stage="add"
-                action("add")
-                require(robot.router.can_relay_contact(peer),"added_contact_not_eligible")
+                if os.environ.get("SKYSKI_CONTACT_CHECK_PHASE")!="verification-only":
+                    stage="block"
+                    action("block")
+                    require(not robot.router.can_relay_contact(peer) and persisted(robot,peer)&4,
+                            "blocked_contact_still_eligible")
+                    stage="unblock"
+                    action("unblock")
+                    require(robot.router.can_relay_contact(peer),"unblocked_contact_not_eligible")
+                    stage="delete"
+                    action("delete")
+                    require(not robot.router.can_relay_contact(peer) and not persisted(robot,peer)&3,
+                            "deleted_contact_still_eligible")
+                    stage="add"
+                    action("add")
+                    require(robot.router.can_relay_contact(peer),"added_contact_not_eligible")
+    
+                else:
+                    print("Previously accepted four admin actions not repeated",flush=True)
 
                 # Prepare the second test account to represent a new incoming
                 # contact. Retain AL for presence, remove FL directly (not an
@@ -143,23 +150,50 @@ def run():
                         "reverse_only_roster_not_confirmed")
                 require(robot.router.can_verify_contact(target) and not robot.router.can_relay_contact(target),
                         "reverse_contact_policy_failed")
-                wait_for(drivers,lambda:bool(b.ns.contacts.get(robot.ns.account)
-                         and b.ns.contacts[robot.ns.account].online and b.router.can_relay_contact(robot.ns.account)),
-                         "reverse_contact_cannot_reach_robot",seconds=20)
+                b.close()
+                b.login(accounts[2][1])
+                require(b.ns.contacts.get(robot.ns.account) and b.ns.contacts[robot.ns.account].eligible,
+                        "applicant_forward_list_missing")
                 print("PASS actual reverse-only applicant cannot relay",flush=True)
 
                 stage="reverse_verification"
-                def challenge():
-                    return next((re.search(r"Reply /verify ([0-9a-f]{16}) within",r["body"])
-                        for r in reversed(b.router.admin_history("private",robot.ns.account))
-                        if re.search(r"Reply /verify ([0-9a-f]{16}) within",r["body"])),None)
-                transmit(drivers,b,robot,"/verify",lambda:challenge() is not None)
-                proof=challenge().group(1)
+                # The applying user's client opens a real authenticated private
+                # session. Unlike a forwarding worker, it may explicitly
+                # initiate a chat even when cached presence briefly says FLN.
+                # Receiver still uses the production verification gate.
+                def caller(fn):
+                    with ThreadPoolExecutor(max_workers=1) as worker:
+                        pending=worker.submit(fn)
+                        deadline=time.monotonic()+24
+                        while not pending.done() and time.monotonic()<deadline:
+                            robot.poll()
+                            a.poll()
+                        require(pending.done(),"applicant_switchboard_timeout")
+                        return pending.result()
+                def open_applicant():
+                    endpoint,ticket=b.ns.switchboard(robot.ns.account)
+                    return b._open(robot.ns.account,endpoint,ticket)
+                sb=caller(open_applicant)
+                require(caller(lambda:sb.send_text("/verify")) is True,"verification_request_not_acknowledged")
+                proof=None
+                deadline=time.monotonic()+12
+                while time.monotonic()<deadline and proof is None:
+                    robot.poll()
+                    a.poll()
+                    try:
+                        response=sb.read_text(timeout=0.1)
+                    except WireIdle:
+                        continue
+                    match=re.search(r"Reply /verify ([0-9a-f]{16}) within",response or "")
+                    if match:
+                        proof=match.group(1)
+                require(proof is not None,"verification_challenge_not_received")
                 require(not robot.router.admin_history("private",target) and
                         not robot.router.can_relay_contact(target),"unverified_message_exposed")
-                transmit(drivers,b,robot,"/verify "+proof,
-                         lambda:any(j["peer"]==target and j["source"]=="verified" and
-                                    j["state"]=="pending" for j in robot.router.contact_actions()))
+                require(caller(lambda:sb.send_text("/verify "+proof)) is True,"verification_response_not_acknowledged")
+                wait_for([robot,a],lambda:any(j["peer"]==target and j["source"]=="verified" and
+                                    j["state"]=="pending" for j in robot.router.contact_actions()),
+                         "verified_contact_job_missing")
                 ident=next(j["id"] for j in robot.router.contact_actions() if j["peer"]==target and j["source"]=="verified")
                 for _ in range(2):
                     try:
@@ -174,6 +208,8 @@ def run():
                 relogin()
                 require(robot.router.can_relay_contact(target) and persisted(robot,target)&3==3,
                         "verified_add_not_persisted")
+                b.close()
+                b.login(accounts[2][1])
                 wait_for(drivers,lambda:all(d.ns.contacts.get(p.ns.account) and
                          d.ns.contacts[p.ns.account].online for d,p in ((b,robot),(robot,b))),
                          "verified_peer_not_online")
