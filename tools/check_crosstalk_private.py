@@ -19,10 +19,10 @@ from skyski_msn.passport import Passport
 from skyski_msn.msnp import WireError
 from skyski_msn.transport import DeliveryNotAttempted
 
-PREFIXES = (
-    "SKYSKI_CROSSTALK",
-    "SKYSKI_CROSSTALK_TEST",
-    "SKYSKI_CROSSTALK_TEST_2",
+SECRET_PAIRS = (
+    ("SKYSKI_CROSSTALK_ACCOUNT", "SKYSKI_CROSSTALK_PASSWORD"),
+    ("SKYSKI_CROSSTALK_TEST_ACCOUNT", "SKYSKI_CROSSTALK_TEST_PASSWORD"),
+    ("SKYSKI_CROSSTALK_TEST_ACCOUNT_2", "SKYSKI_CROSSTALK_TEST_PASSWORD_2"),
 )
 
 
@@ -37,10 +37,10 @@ def require(condition, reason):
 
 def credentials():
     result = []
-    for prefix in PREFIXES:
-        account = os.environ.get(prefix + "_ACCOUNT", "")
-        password = os.environ.get(prefix + "_PASSWORD", "")
-        require(bool(account and password), "dedicated_secrets_missing")
+    for i, (account_key, password_key) in enumerate(SECRET_PAIRS, 1):
+        account = os.environ.get(account_key, "")
+        password = os.environ.get(password_key, "")
+        require(bool(account and password), f"dedicated_secrets_missing_account_{i}")
         result.append((address(account), password))
     require(len({account for account, _ in result}) == len(result), "accounts_must_be_distinct")
     return result
