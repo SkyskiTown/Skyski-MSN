@@ -144,6 +144,7 @@ class Notification:
         self.seq=0
         self.ready=False
         self.contacts={}
+        self.groups=set()
         self.invitations=[]
         self.challenge_replies=set()
         self.ping_due=clock()+30
@@ -232,6 +233,7 @@ class Notification:
         expected=_number(f.args[2],MAX_CONTACTS)
         groups=_number(f.args[3],MAX_CONTACTS)
         self.contacts={}
+        self.groups=set()
         n=0
         g=0
         deadline=self.clock()+30
@@ -253,6 +255,10 @@ class Notification:
             elif f.command=="LSG":
                 if g>=groups or len(f.args)<2:
                     raise WireError("invalid_roster_snapshot")
+                group=_number(f.args[0],2**31-1)
+                if group in self.groups:
+                    raise WireError("duplicate_roster_group")
+                self.groups.add(group)
                 g+=1
             elif f.command in ("ADD","REM","RNG","NLN","ILN","FLN"):
                 # A moving snapshot cannot be committed safely; reconnect.
@@ -359,14 +365,19 @@ class Notification:
             raise WireError("invalid_switchboard_transfer")
         return f.args[2],f.args[4]
 
-    def modify_list(self,operation,list_name,peer):
+    def modify_list(self,operation,list_name,peer,*,group=None):
         """One explicit authenticated server list change; caller handles policy."""
         peer=address(peer)
         if (not self.ready or peer==self.account or operation not in ("ADD","REM")
             or list_name not in ("FL","AL","BL")):
             raise WireError("invalid_list_operation")
+        if group is not None and (operation!="ADD" or list_name!="FL"
+                                  or type(group) is not int or group not in self.groups):
+            raise WireError("invalid_list_group")
         tid=self._next()
         args=(list_name,peer,quote(peer,safe="")) if operation=="ADD" else (list_name,peer)
+        if group is not None:
+            args+= (group,)
         self._send(operation,tid,*args)
         f=self._receive_until((operation,),tid)
         if len(f.args)<4 or f.args[1]!=list_name or address(f.args[3])!=peer:

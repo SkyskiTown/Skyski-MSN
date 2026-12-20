@@ -298,6 +298,10 @@ class TestCrossTalk(unittest.TestCase):
         self.addCleanup(release.set)
         def ns(wire):
             self.handshake(wire)
+            fl=wire.read()
+            self.assertEqual(fl.command,"ADD")
+            self.assertEqual(fl.args[1:],("FL","new@example.invalid","new%40example.invalid","0"))
+            wire.send("ADD",fl.args[0],"FL",18,"new@example.invalid","New",0)
             add=wire.read()
             self.assertEqual(add.command,"ADD")
             self.assertEqual(add.args[1:3],("BL",PEER))
@@ -323,6 +327,10 @@ class TestCrossTalk(unittest.TestCase):
         driver=CrossTalkDriver(self.router,BOT,fixture.policy,self.passport())
         self.addCleanup(driver.close)
         driver.login("PASSWORD_FIXTURE")
+        with self.assertRaisesRegex(WireError,"invalid_list_group"):
+            driver.ns.modify_list("ADD","FL","new@example.invalid",group=999)
+        driver.ns.modify_list("ADD","FL","new@example.invalid",group=0)
+        self.assertTrue(driver.ns.contacts["new@example.invalid"].eligible)
         driver.ns.modify_list("ADD","BL",PEER)
         self.assertFalse(driver.ns.contacts[PEER].eligible)
         driver.ns.modify_list("REM","BL",PEER)

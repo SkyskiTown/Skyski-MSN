@@ -60,17 +60,23 @@ class TracedEndpoints(EndpointPolicy):
             wire = super().open(endpoint)
         except EndpointRejected as exc:
             # Public service redirect metadata only; never log unknown host strings.
-            self.trace.append("endpoint:" + str(exc))
+            self.trace.append("endpoint:" + str(exc) + ":" + exc.public_port)
             raise
         read, send = wire.read, wire.send
 
         def read_safe(*args, **kwargs):
             frame = read(*args, **kwargs)
-            self.trace.append("<<" + frame.command + "/" + str(len(frame.args)))
+            detail = ""
+            if frame.command in ("ADD", "REM") and len(frame.args) >= 2 and frame.args[1] in ("FL","AL","RL","BL","PL"):
+                detail = ":" + frame.args[1]
+            elif frame.command == "LST" and len(frame.args) >= 3 and re.fullmatch(r"[0-9]{1,2}",frame.args[2]):
+                detail = ":flags=" + frame.args[2]
+            self.trace.append("<<" + frame.command + "/" + str(len(frame.args)) + detail)
             return frame
 
         def send_safe(command, *args, **kwargs):
-            self.trace.append(">>" + command + "/" + str(len(args)))
+            detail = ":" + args[1] if command in ("ADD","REM") and len(args) >= 2 and args[1] in ("FL","AL","BL") else ""
+            self.trace.append(">>" + command + "/" + str(len(args)) + detail)
             return send(command, *args, **kwargs)
 
         wire.read, wire.send = read_safe, send_safe
@@ -173,10 +179,14 @@ def run():
                     target = peer.ns.account
                     row = driver.ns.contacts.get(target)
                     require(not row or not row.flags & 4, "test_contact_already_blocked")
-                    for list_name, bit in (("AL", 2), ("FL", 1)):
+                    for list_name, bit in (("FL", 1), ("AL", 2)):
+                        stage = f"mutual_contact_{i+1}_{list_name}"
                         row = driver.ns.contacts.get(target)
                         if not row or not row.flags & bit:
-                            driver.ns.modify_list("ADD", list_name, target)
+                            # Historical FL ADD supports an explicit group. Use only
+                            # the default group actually advertised by the server.
+                            group = 0 if list_name == "FL" and 0 in driver.ns.groups else None
+                            driver.ns.modify_list("ADD", list_name, target, group=group)
                         require(driver.ns.contacts[target].flags & bit, "list_ack_not_applied")
                     print(f"PASS contact pair direction {i+1}; AL and FL", flush=True)
                     for item in drivers:
